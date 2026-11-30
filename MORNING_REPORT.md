@@ -137,10 +137,11 @@ ProseMirror，文本只能走 `el.editor.chain()…insertContent()`，而且 DOM
 | 位置 | 内容 | 要不要清 |
 | :--- | :--- | :--- |
 | `D:\vscode_project\museai-acp\` | 整个项目 | 留着 |
-| Codeg 自定义 agent：**`museai-acp (mock)`** | DB `custom_agent` id=3，指向上面目录，带 `--mock` | **建议留着**，你早上直接用它点两下就能看到效果；不想留就在 Settings → Agents 里删掉 |
-| Codeg 会话 `…\chat-sessions\2026-11-30\65a514f538084d40b47962fcddaf6fc2\` | E2E 留下的 `demo.py` 和一个聊天记录 | 可删，就是个 26 字节的 hello world |
-| Codeg 内置浏览器标签页 `127.0.0.1:3080/workspace` | 我开的，停在 E2E 那条会话上 | 可关 |
+| Codeg 自定义 agent：**`museai-acp (mock)`** | DB `custom_agent` id=3，`uvx` + 本地路径 + `--mock` | **故意留着**：你早上可以先点它两下确认 UI 链路通，再去配真账号那版。不想要就在 **Settings → Agents** 里删掉 |
+| Codeg 会话 `…\chat-sessions\2026-11-30\65a514f538084d40b47962fcddaf6fc2\` | E2E 留下的 `demo.py`（26 字节）和这条聊天记录 | 可删 |
+| Codeg 内置浏览器标签页 `127.0.0.1:3080/workspace` | 停在 E2E 那条会话上 | 可关 |
 | `_scratch/` | 我调试用的探针脚本，已在 `.gitignore` 里 | 可删 |
+| `dist/` | 本地构建的 wheel + sdist（也在 Release 上） | 可删 |
 
 **没有**提交任何 cookie / token / API key / 真实聊天日志（`.gitignore` 里做了硬拦截，提交前也 grep 过）；
 **没有**碰你其它项目目录和全局配置。
