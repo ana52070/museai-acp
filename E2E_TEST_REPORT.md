@@ -256,7 +256,7 @@ Everything else in this report is measured, not assumed.
 ```bash
 uv sync --all-extras
 uv run ruff check .                                        # clean
-uv run pytest -q                                           # 162 passed
+uv run pytest -q                                           # 170 passed
 uv run museai-acp --selftest                               # ok: true (10 pass / 1 skip)
 uv run python scripts/e2e_codeg_browser.py                 # 37 passed / 0 failed
 uv run museai-acp --mock                                   # then point Codeg or Zed at it
