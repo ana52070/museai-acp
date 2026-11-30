@@ -1,0 +1,58 @@
+# --- credentials: never commit these -----------------------------------------
+cookies.txt
+*cookies*.txt
+cookies.json
+tokens.json
+*tokens*.json
+.env
+.env.*
+!.env.example
+secrets.json
+*.pem
+*.key
+
+# --- muse-cli local state ----------------------------------------------------
+.muse-cli/
+muse-cli/
+
+# --- python ------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+sdist/
+wheels/
+*.egg-info/
+.eggs/
+.venv/
+venv/
+env/
+.python-version
+
+# --- tooling caches ----------------------------------------------------------
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+_scratch/
+
+# --- runtime artifacts -------------------------------------------------------
+/tmp/
+*.log
+logs/
+recordings/
+*.har
+
+# --- editors / OS ------------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
