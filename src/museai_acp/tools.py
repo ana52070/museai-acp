@@ -1,0 +1,530 @@
+"""The four local atomic tools, their result types, and diff generation.
+
+Scope is deliberately narrow: enough to configure an environment and do light
+coding, and nothing that can exfiltrate data or reach the network on its own.
+
+Tools:
+    list_files(path, max_depth)
+    read_file(path, start_line, end_line)
+    edit_file(path, old_text, new_text, create_if_missing)
+    run_shell(command, timeout_sec)
+"""
+
+from __future__ import annotations
+
+import contextlib
+import difflib
+import os
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .config import Config
+from .security import (
+    IGNORED_DIRS,
+    SandboxError,
+    classify_command,
+    resolve_in_workspace,
+)
+
+# --------------------------------------------------------------------------- #
+# result types
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(slots=True)
+class ToolResult:
+    """What a tool returns to the agent loop."""
+
+    ok: bool
+    output: str
+    # Unified diff for edit_file, so the client can render a patch.
+    diff: str | None = None
+    # Structured payload for logging / debugging.
+    meta: dict[str, object] = field(default_factory=dict)
+
+    def to_model_text(self) -> str:
+        header = "OK" if self.ok else "ERROR"
+        return f"[{header}] {self.output}"
+
+
+class ToolError(Exception):
+    """A tool refused or failed in a way the model should see."""
+
+
+# --------------------------------------------------------------------------- #
+# truncation helper
+# --------------------------------------------------------------------------- #
+
+
+def truncate_middle(text: str, limit: int) -> str:
+    """Keep the head and tail of *text* so long output cannot blow up context."""
+    if limit <= 0 or len(text) <= limit:
+        return text
+    marker = f"\n\n... [{len(text) - limit} characters elided] ...\n\n"
+    keep = max(0, limit - len(marker))
+    head = keep // 2
+    tail = keep - head
+    return text[:head] + marker + text[-tail:] if tail else text[:head] + marker
+
+
+# --------------------------------------------------------------------------- #
+# 1. list_files
+# --------------------------------------------------------------------------- #
+
+
+def list_files(cwd: str, path: str = ".", max_depth: int = 3, *,
+               config: Config | None = None) -> ToolResult:
+    """List a directory tree under the workspace, skipping noise directories."""
+    allow_outside = bool(config and config.allow_outside_cwd)
+    cap = config.list_max_depth if config else 3
+    depth_limit = max(1, min(int(max_depth or 1), cap))
+
+    try:
+        root = resolve_in_workspace(cwd, path, allow_outside=allow_outside)
+    except SandboxError as exc:
+        return ToolResult(False, str(exc))
+
+    if not root.exists():
+        return ToolResult(False, f"path does not exist: {path}")
+    if root.is_file():
+        return ToolResult(True, f"{path} (file, {root.stat().st_size} bytes)")
+
+    lines: list[str] = []
+    budget = 4000
+    truncated = False
+
+    def walk(directory: Path, prefix: str, depth: int) -> None:
+        nonlocal truncated
+        if depth > depth_limit:
+            return
+        try:
+            entries = sorted(
+                directory.iterdir(), key=lambda p: (p.is_file(), p.name.lower())
+            )
+        except OSError as exc:
+            lines.append(f"{prefix}[unreadable: {exc}]")
+            return
+        for entry in entries:
+            if truncated:
+                return
+            if entry.name in IGNORED_DIRS:
+                continue
+            if len(lines) >= budget:
+                truncated = True
+                return
+            try:
+                is_dir = entry.is_dir()
+            except OSError:
+                continue
+            if is_dir:
+                lines.append(f"{prefix}{entry.name}/")
+                walk(entry, prefix + "  ", depth + 1)
+            else:
+                try:
+                    size = entry.stat().st_size
+                except OSError:
+                    size = -1
+                lines.append(f"{prefix}{entry.name} ({size} bytes)")
+
+    walk(root, "", 1)
+
+    if not lines:
+        return ToolResult(True, f"{path}: empty directory (after ignoring noise dirs)")
+
+    body = "\n".join(lines)
+    if truncated:
+        body += "\n... (listing truncated; narrow the path or reduce max_depth)"
+    return ToolResult(
+        True,
+        f"{path} (max_depth={depth_limit}):\n{body}",
+        meta={"entries": len(lines), "truncated": truncated},
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 2. read_file
+# --------------------------------------------------------------------------- #
+
+
+def read_file(cwd: str, path: str, start_line: int = 1, end_line: int = 200, *,
+              config: Config | None = None) -> ToolResult:
+    """Read a UTF-8 text file with 1-based line numbers."""
+    allow_outside = bool(config and config.allow_outside_cwd)
+    byte_limit = config.read_limit_bytes if config else 64 * 1024
+
+    try:
+        target = resolve_in_workspace(cwd, path, allow_outside=allow_outside)
+    except SandboxError as exc:
+        return ToolResult(False, str(exc))
+
+    if not target.exists():
+        return ToolResult(False, f"file does not exist: {path}")
+    if target.is_dir():
+        return ToolResult(False, f"{path} is a directory; use list_files instead")
+
+    try:
+        size = target.stat().st_size
+    except OSError as exc:
+        return ToolResult(False, f"cannot stat {path}: {exc}")
+
+    try:
+        raw = target.read_bytes()
+    except OSError as exc:
+        return ToolResult(False, f"cannot read {path}: {exc}")
+
+    clipped = False
+    if len(raw) > byte_limit:
+        raw = raw[:byte_limit]
+        clipped = True
+
+    if b"\x00" in raw[:4096]:
+        return ToolResult(False, f"{path} looks like a binary file; refusing to read")
+
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("utf-8", errors="replace")
+
+    lines = text.splitlines()
+    total = len(lines)
+    start = max(1, int(start_line or 1))
+    end = int(end_line or (start + 199))
+    if end < start:
+        end = start
+    end = min(end, total) if total else 0
+
+    if total == 0:
+        return ToolResult(True, f"{path} is empty", meta={"size": size})
+
+    selected = lines[start - 1 : end]
+    width = len(str(end))
+    numbered = "\n".join(
+        f"{str(n).rjust(width)} | {line}" for n, line in enumerate(selected, start=start)
+    )
+
+    notes = []
+    if clipped:
+        notes.append(f"file larger than {byte_limit} bytes; only the first part was read")
+    if end < total:
+        notes.append(f"showing lines {start}-{end} of {total}; request more with start_line/end_line")
+    if notes:
+        numbered += "\n\n(" + "; ".join(notes) + ")"
+
+    return ToolResult(
+        True,
+        numbered,
+        meta={"total_lines": total, "shown": [start, end], "truncated": clipped},
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 3. edit_file
+# --------------------------------------------------------------------------- #
+
+
+def make_unified_diff(old: str, new: str, path: str, *, context: int = 3) -> str:
+    """Standard unified diff for the client's approval dialog."""
+    old_lines = old.splitlines(keepends=True)
+    new_lines = new.splitlines(keepends=True)
+    # difflib emits "--- \n+++ \n" for empty input; use /dev/null style labels.
+    from_label = f"a/{path}" if old_lines else "/dev/null"
+    to_label = f"b/{path}"
+    diff = difflib.unified_diff(
+        old_lines, new_lines, fromfile=from_label, tofile=to_label, n=context
+    )
+    text = "".join(diff)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    return text
+
+
+def edit_file(cwd: str, path: str, old_text: str = "", new_text: str = "",
+              create_if_missing: bool = False, *, config: Config | None = None
+              ) -> ToolResult:
+    """Replace ``old_text`` with ``new_text``, or create the file.
+
+    ``old_text`` must be unique in the file when provided; ambiguity is
+    reported instead of guessing, so the model has to disambiguate.
+    """
+    allow_outside = bool(config and config.allow_outside_cwd)
+
+    try:
+        target = resolve_in_workspace(cwd, path, allow_outside=allow_outside)
+    except SandboxError as exc:
+        return ToolResult(False, str(exc))
+
+    exists = target.exists()
+    if exists and target.is_dir():
+        return ToolResult(False, f"{path} is a directory")
+
+    if not exists:
+        if not create_if_missing:
+            return ToolResult(
+                False,
+                f"{path} does not exist. Pass create_if_missing=true to create it.",
+            )
+        if old_text:
+            return ToolResult(
+                False,
+                f"{path} does not exist, so old_text cannot match. "
+                "Pass an empty old_text to create the file.",
+            )
+        new_content = new_text
+        before = ""
+    else:
+        try:
+            before = target.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return ToolResult(False, f"cannot read {path}: {exc}")
+
+        if not old_text:
+            return ToolResult(
+                False,
+                "old_text is empty but the file exists. Refusing to overwrite a whole "
+                "file implicitly; pass the exact text to replace, or delete it first.",
+            )
+
+        occurrences = before.count(old_text)
+        if occurrences == 0:
+            return ToolResult(
+                False,
+                f"old_text was not found in {path}. Read the file again and copy the "
+                "exact text, including indentation.",
+            )
+        if occurrences > 1:
+            return ToolResult(
+                False,
+                f"old_text appears {occurrences} times in {path}; include more "
+                "surrounding context so the replacement is unique.",
+            )
+        new_content = before.replace(old_text, new_text, 1)
+
+    diff = make_unified_diff(before, new_content, path)
+    if not diff:
+        return ToolResult(True, f"{path} already matches the requested content; no change")
+
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(new_content, encoding="utf-8", newline="")
+    except OSError as exc:
+        return ToolResult(False, f"cannot write {path}: {exc}", diff=diff)
+
+    action = "created" if not exists else "updated"
+    return ToolResult(
+        True,
+        f"{action} {path} (+{_count(diff, '+')} -{_count(diff, '-')} lines)",
+        diff=diff,
+        meta={"created": not exists, "path": str(target)},
+    )
+
+
+def _count(diff: str, prefix: str) -> int:
+    return sum(
+        1
+        for line in diff.splitlines()
+        if line.startswith(prefix) and not line.startswith(prefix * 3)
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 4. run_shell
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(slots=True)
+class ShellOutcome:
+    command: str
+    exit_code: int | None
+    stdout: str
+    stderr: str
+    timed_out: bool
+    duration_sec: float
+
+
+def run_shell(cwd: str, command: str, timeout_sec: int | None = None, *,
+              config: Config | None = None) -> ToolResult:
+    """Run a shell command inside the workspace with a hard timeout.
+
+    stdout and stderr are combined and truncated head+tail so a runaway command
+    cannot consume the whole context window.
+    """
+    if not command or not command.strip():
+        return ToolResult(False, "command must not be empty")
+
+    cap = config.shell_timeout_sec if config else 60
+    output_limit = config.shell_output_limit if config else 8000
+    timeout = max(1, min(int(timeout_sec or cap), cap))
+
+    verdict = classify_command(command)
+    is_shell_builtin = command.strip().split()[0].lower() in {"cd"}
+
+    # We do not block non-whitelisted commands here: the approval layer decides.
+    # We *do* refuse a command that we could not even parse.
+    if not verdict.allowed and "could not parse" in verdict.reason:
+        return ToolResult(False, verdict.reason)
+
+    import time
+
+    started = time.monotonic()
+    try:
+        proc = subprocess.Popen(
+            command,
+            shell=True,
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            encoding="utf-8",
+            **_process_group_kwargs(),
+        )
+    except OSError as exc:
+        return ToolResult(False, f"could not start command: {exc}")
+
+    timed_out = False
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_tree(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=5)
+        except (subprocess.TimeoutExpired, OSError):
+            stdout, stderr = "", ""
+    except (KeyboardInterrupt, OSError):
+        _kill_tree(proc)
+        return ToolResult(False, "command was interrupted")
+
+    duration = time.monotonic() - started
+    code = proc.returncode
+
+    parts: list[str] = []
+    if stdout.strip():
+        parts.append(stdout.rstrip())
+    if stderr.strip():
+        parts.append(("[stderr]\n" if parts else "") + stderr.rstrip())
+    if not parts:
+        parts.append("(no output)")
+
+    body = "\n".join(parts)
+    body = truncate_middle(body, output_limit)
+
+    if timed_out:
+        return ToolResult(
+            False,
+            f"command timed out after {timeout}s and was killed.\n{body}",
+            meta={"timed_out": True, "duration": duration,
+                  "command": command, "exit_code": code},
+        )
+
+    ok = code == 0
+    prefix = "" if ok else f"(exit code {code})\n"
+    return ToolResult(
+        ok,
+        f"{prefix}{body}",
+        meta={
+            "exit_code": code,
+            "duration": duration,
+            "timed_out": False,
+            "command": command,
+            "shell_builtin": is_shell_builtin,
+        },
+    )
+
+
+def _process_group_kwargs() -> dict[str, object]:
+    """Start the child in its own group where the platform supports it."""
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Kill a child and its descendants; a plain kill leaves grandchildren."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+        else:
+            import signal
+
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    with contextlib.suppress(OSError):
+        proc.kill()
+
+
+# --------------------------------------------------------------------------- #
+# registry / dispatch
+# --------------------------------------------------------------------------- #
+
+TOOL_NAMES = ("list_files", "read_file", "edit_file", "run_shell")
+
+# Tools that mutate the workspace and therefore always need approval (in `ask`).
+MUTATING_TOOLS = frozenset({"edit_file", "run_shell"})
+
+
+def default_shell() -> str:
+    return "powershell" if sys.platform == "win32" else "bash"
+
+
+def dispatch_tool(cwd: str, name: str, arguments: dict, *,
+                  config: Config | None = None) -> ToolResult:
+    """Validate and run one tool call. Never raises."""
+    if name not in TOOL_NAMES:
+        return ToolResult(
+            False,
+            f"unknown tool {name!r}. Available tools: {', '.join(TOOL_NAMES)}",
+        )
+    if not isinstance(arguments, dict):
+        return ToolResult(False, "tool arguments must be a JSON object")
+
+    try:
+        if name == "list_files":
+            return list_files(
+                cwd,
+                str(arguments.get("path") or "."),
+                int(arguments.get("max_depth") or 3),
+                config=config,
+            )
+        if name == "read_file":
+            return read_file(
+                cwd,
+                str(arguments.get("path") or ""),
+                int(arguments.get("start_line") or 1),
+                int(arguments.get("end_line") or 200),
+                config=config,
+            )
+        if name == "edit_file":
+            return edit_file(
+                cwd,
+                str(arguments.get("path") or ""),
+                str(arguments.get("old_text") or ""),
+                str(arguments.get("new_text") or ""),
+                bool(arguments.get("create_if_missing") or False),
+                config=config,
+            )
+        return run_shell(
+            cwd,
+            str(arguments.get("command") or ""),
+            arguments.get("timeout_sec"),
+            config=config,
+        )
+    except (TypeError, ValueError) as exc:
+        return ToolResult(
+            False,
+            f"invalid arguments for {name}: {exc}. Check the types and try again.",
+        )
+    except Exception as exc:  # noqa: BLE001 - a tool must never crash the turn
+        return ToolResult(False, f"{name} failed unexpectedly: {exc}")

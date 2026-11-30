@@ -1,0 +1,263 @@
+"""Path and command sandboxing for museai-acp.
+
+Everything the model can touch goes through this module. Two hard rules:
+
+1. A file path, once resolved with :func:`os.path.realpath`, must stay inside
+   the session ``cwd``. This catches ``..`` traversal *and* symlinks pointing
+   out of the workspace, because ``realpath`` resolves links before we compare.
+2. A shell command may only auto-approve when every simple command in it is on
+   the read-only whitelist, and the whole string contains no pipeline,
+   redirect, command separator, or substitution syntax.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+
+# Directories that would drown the model in noise.
+IGNORED_DIRS = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".pytest_cache",
+        ".tox",
+        "dist",
+        "build",
+        ".next",
+        ".turbo",
+        "target",
+    }
+)
+
+# Shell metacharacters that make a command non-whitelistable. Order matters
+# only for readability; detection is a plain substring scan.
+SHELL_METACHARACTERS = ("|", ";", "&", ">", "<", "$(", "`", "\n", "\r", "${", "||", "&&")
+
+# First-word whitelist: command -> allowed argument shape validator name.
+# Read-only binaries only. Anything that can write, delete, or execute
+# arbitrary code is deliberately absent.
+_READ_ONLY_COMMANDS = frozenset(
+    {
+        "ls", "dir", "pwd", "cd", "cat", "head", "tail", "wc", "stat", "file",
+        "which", "where", "whoami", "hostname", "date", "echo", "tree",
+        "grep", "rg", "find", "diff", "sort", "uniq", "cut", "tr", "basename",
+        "dirname", "realpath", "du", "df", "uname", "env", "printenv",
+        "type", "id", "groups", "nproc", "free", "uptime", "locale",
+    }
+)
+
+# Multi-word commands that are read-only in specific shapes, e.g. "git status".
+_READ_ONLY_PAIRS = frozenset(
+    {
+        ("git", "status"),
+        ("git", "diff"),
+        ("git", "log"),
+        ("git", "show"),
+        ("git", "branch"),
+        ("git", "remote"),
+        ("git", "rev-parse"),
+        ("git", "describe"),
+        ("git", "blame"),
+        ("python", "--version"),
+        ("python3", "--version"),
+        ("node", "-v"),
+        ("node", "--version"),
+        ("npm", "--version"),
+        ("uv", "--version"),
+        ("pip", "--version"),
+        ("go", "version"),
+        ("rustc", "--version"),
+        ("cargo", "--version"),
+    }
+)
+
+# `find` is only read-only while it has no mutating action.
+_FIND_FORBIDDEN = frozenset({"-delete", "-exec", "-execdir", "-ok", "-fprint", "-fls"})
+
+_SAFE_ARG_RE = re.compile(r"^[\w@%+=:,./\\~^\-\[\]{}*?!#]+$")
+
+
+class ApprovalMode(StrEnum):
+    """How much autonomy the agent has for privileged operations."""
+
+    ASK = "ask"
+    READ_ONLY = "read_only"
+    AUTO = "auto"
+
+    @classmethod
+    def parse(cls, value: str | None, default: ApprovalMode | None = None) -> ApprovalMode:
+        if value:
+            normalized = str(value).strip().lower().replace("-", "_")
+            for member in cls:
+                if member.value == normalized:
+                    return member
+        return default or cls.ASK
+
+
+class SandboxError(Exception):
+    """Raised when a path escapes the workspace or cannot be resolved."""
+
+
+@dataclass(slots=True)
+class CommandVerdict:
+    """Outcome of evaluating a shell command against the whitelist."""
+
+    allowed: bool
+    reason: str
+
+
+def resolve_in_workspace(cwd: str | Path, path: str | Path, *,
+                         allow_outside: bool = False) -> Path:
+    """Resolve *path* and prove it stays inside *cwd*.
+
+    ``realpath`` is applied to both sides so that symlink escapes are caught:
+    a link inside the workspace pointing to ``/etc`` resolves outside and is
+    rejected.
+
+    Raises:
+        SandboxError: if the path is empty, cannot be resolved, or escapes.
+    """
+    if path is None or str(path).strip() == "":
+        raise SandboxError("path must not be empty")
+
+    root = Path(os.path.realpath(str(cwd)))
+    raw = str(path)
+
+    # Windows absolute paths and POSIX absolute paths are both handled by
+    # Path(); a relative path is joined onto the workspace root first.
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        candidate = root / candidate
+
+    # Resolve symlinks even for not-yet-existing files by resolving the
+    # nearest existing ancestor, then re-appending the remainder.
+    resolved = _resolve_allow_missing(candidate)
+
+    if allow_outside:
+        return resolved
+
+    if resolved != root and root not in resolved.parents:
+        raise SandboxError(
+            f"path escapes the workspace: {raw!r} resolved to {str(resolved)!r}, "
+            f"which is outside {str(root)!r}"
+        )
+    return resolved
+
+
+def _resolve_allow_missing(candidate: Path) -> Path:
+    """realpath() the deepest existing ancestor, then re-append the tail."""
+    candidate = Path(os.path.abspath(str(candidate)))
+    missing: list[str] = []
+    current = candidate
+    # Bounded by path depth; each step strips one component.
+    for _ in range(256):
+        try:
+            if current.exists() or current.is_symlink():
+                base = Path(os.path.realpath(str(current)))
+                return base.joinpath(*reversed(missing)) if missing else base
+        except OSError:
+            pass
+        parent = current.parent
+        if parent == current:
+            return Path(os.path.realpath(str(candidate)))
+        missing.append(current.name)
+        current = parent
+    return Path(os.path.realpath(str(candidate)))
+
+
+def has_shell_metacharacters(command: str) -> bool:
+    """True when the command uses pipes, redirects, chaining, or substitution."""
+    return any(token in command for token in SHELL_METACHARACTERS)
+
+
+def classify_command(command: str) -> CommandVerdict:
+    """Decide whether a shell command is safe to run without asking the user."""
+    if not command or not command.strip():
+        return CommandVerdict(False, "empty command")
+
+    if has_shell_metacharacters(command):
+        return CommandVerdict(
+            False,
+            "contains shell metacharacters (pipe, redirect, separator or substitution)",
+        )
+
+    try:
+        # posix=False keeps Windows paths with backslashes intact.
+        tokens = shlex.split(command, posix=False)
+    except ValueError as exc:
+        return CommandVerdict(False, f"could not parse command: {exc}")
+
+    if not tokens:
+        return CommandVerdict(False, "empty command")
+
+    # Strip surrounding quotes shlex may have left attached in non-posix mode.
+    tokens = [tok.strip('"').strip("'") for tok in tokens if tok.strip('"').strip("'")]
+    if not tokens:
+        return CommandVerdict(False, "empty command")
+
+    head = _basename(tokens[0]).lower()
+    second = tokens[1].lower() if len(tokens) > 1 else ""
+
+    if head not in _READ_ONLY_COMMANDS and (head, second) not in _READ_ONLY_PAIRS:
+        return CommandVerdict(False, f"'{head}' is not on the read-only whitelist")
+
+    if head == "find":
+        for token in tokens[1:]:
+            if token.lower() in _FIND_FORBIDDEN:
+                return CommandVerdict(False, f"'find' with {token} can modify the filesystem")
+
+    if head in {"env", "printenv"}:
+        # env/printenv can leak credentials into the transcript.
+        for token in tokens[1:]:
+            if "=" in token or token.lower() in {"-u", "--unset"}:
+                return CommandVerdict(False, "env with assignments could leak secrets")
+
+    for token in tokens[1:]:
+        if not _SAFE_ARG_RE.match(token):
+            return CommandVerdict(False, f"argument {token!r} contains unsafe characters")
+
+    return CommandVerdict(True, f"'{head}' is a whitelisted read-only command")
+
+
+def _basename(token: str) -> str:
+    return re.split(r"[\\/]", token)[-1] or token
+
+
+def should_auto_approve(tool: str, *, mode: ApprovalMode, command: str | None = None) -> bool:
+    """Return True when *tool* may run without asking the user."""
+    if mode is ApprovalMode.AUTO:
+        return True
+    if mode is ApprovalMode.READ_ONLY:
+        # Read-only mode permits inspection tools only, never writes or shells.
+        return tool in {"list_files", "read_file"}
+    # ASK mode: inspection is safe; writes and shells need explicit approval,
+    # except whitelisted read-only shell commands.
+    if tool in {"list_files", "read_file"}:
+        return True
+    if tool == "run_shell" and command:
+        return classify_command(command).allowed
+    return False
+
+
+def describe_denial(tool: str, *, mode: ApprovalMode, command: str | None = None) -> str:
+    """Human-readable reason a tool was refused outright."""
+    if mode is ApprovalMode.READ_ONLY:
+        if tool == "edit_file":
+            return "approval mode is read_only: file writes are disabled for this session"
+        if tool == "run_shell":
+            return "approval mode is read_only: shell execution is disabled for this session"
+    if tool == "run_shell" and command:
+        return classify_command(command).reason
+    return f"{tool} is not permitted in {mode.value} mode"
