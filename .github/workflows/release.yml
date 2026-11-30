@@ -56,7 +56,7 @@ jobs:
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           name: museai-acp ${{ github.event.inputs.tag || github.ref_name }}
-          body_path: RELEASE_NOTES_v0.1.0.md
+          body_path: RELEASE_NOTES.md
           # Explicit globs: `dist/*` would also match the `*` placeholder
           # .gitignore that hatchling drops in dist/, which then ships as a
           # bogus `default.gitignore` release asset.

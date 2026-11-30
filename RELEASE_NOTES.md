@@ -1,4 +1,4 @@
-# museai-acp v0.1.0
+# museai-acp v0.1.1
 
 **First public release.** An ACP (Agent Client Protocol) adapter that puts your own
 [muse.ai](https://muse.ai) personal agent inside Codeg and Zed — single process, no public
@@ -76,11 +76,30 @@ The full table, plus the security model and the risks section, is in the
 | Gate | Result |
 | :--- | :--- |
 | `ruff check .` | clean |
-| `pytest` | **162 passed** |
+| `pytest` | **170 passed** |
 | `museai-acp --selftest` | `ok: true` — 10 pass, 0 fail, 1 skip (`muse_login`, no credentials on the build host) |
-| `uv build` | `museai_acp-0.1.0-py3-none-any.whl` + `sdist` |
+| `scripts/e2e_codeg_browser.py` | 37 passed, 0 failed (CI: 28 passed / 1 skipped — no Codeg transcript there) |
+| `uv build` | `museai_acp-0.1.1-py3-none-any.whl` + `sdist` |
 | Live Codeg UI E2E (`--mock`) | 4 scenarios pass — see [`E2E_TEST_REPORT.md`](E2E_TEST_REPORT.md) |
 | Live muse.ai E2E | **skipped** — no account credentials on the build host |
+
+### Fixed since v0.1.0
+
+- **`print-codeg-config` emitted a distribution Codeg rejects.** It produced
+  `{"binary": {"<platform>": {"command": …}}}`, which the API answers with HTTP 422
+  (`missing field 'archive'`); and the alternative of naming the bare package fails preflight with
+  *"museai-acp was not found in the package registry"* because the package is not on PyPI. It now emits
+  `{"uvx": {"package": "<checkout path>", "cmd": "museai-acp", …}}`, the shape the recorded E2E
+  registration actually used. `tests/test_cli.py` pins both traps.
+- **The release shipped a stray `default.gitignore` asset.** hatchling writes a placeholder `.gitignore`
+  into `dist/`, and the `dist/*` glob uploaded it alongside the wheel. Narrowed to `*.whl` and `*.tar.gz`,
+  with `fail_on_unmatched_files: true` so a future rename fails loudly instead of shipping nothing.
+- Release notes now live at `RELEASE_NOTES.md` rather than a version-stamped filename, so the workflow
+  does not need editing for every release.
+
+If you already installed v0.1.0 and ran `print-codeg-config`, that config would not have registered —
+use v0.1.1. Nothing else changed: the ACP server, transport, pool, parser, tools and security layers are
+byte-identical between the two releases.
 
 ## Known limitations
 
