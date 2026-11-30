@@ -1,4 +1,4 @@
-# 早晨报告 — `museai-acp` v0.1.0
+# 早晨报告 — `museai-acp` v0.1.1
 
 > 一夜无人值守跑完。所有能自动验证的部分**已真跑通**；唯一跳过的是需要 muse.ai 账号的真机测试 ——
 > 这台机器上没有任何凭据，按你的交代「拿不到账号测试就先别测试」，没有伪造这部分结果。
@@ -13,7 +13,7 @@
 | 自动化验证（lint / 单测 / 自检 / E2E 回放） | **全绿** |
 | Codeg 真实客户端端到端（离线 `--mock`） | **4 个场景全过**，11 张截图 + 原始报文留证 |
 | 真实 muse.ai 账号联调 | **跳过**（无凭据），需要你早上跑一次 |
-| GitHub 发布 | **已推送** `ana52070/museai-acp`，CI 9 格全绿，Release `v0.1.0` 已带产物出门 |
+| GitHub 发布 | **已推送** `ana52070/museai-acp`，CI 9 格全绿，**`v0.1.1`** 已带产物出门（0.1.0 有个配置生成的坑，见第九节） |
 
 一句话：**产品是能用的，缺的只是「用真账号打一次」这一步验证。**
 
@@ -65,7 +65,7 @@ uv build                                       # wheel + sdist
   装 wheel 后实跑 `--version` 和 `--selftest`。
 - `.github/workflows/release.yml` — 打 `v*` tag 触发，先校验 tag 与包版本一致，再 lint/test，
   然后 `uv build` + `softprops/action-gh-release@v2` 发 Release（正文取
-  `RELEASE_NOTES_v0.1.0.md`）。
+  `RELEASE_NOTES.md`，文件名不带版本号，省得每次发版都改 workflow）。
 
 ---
 
@@ -167,10 +167,11 @@ uv run museai-acp --selftest     # 期望 11/11，muse_login 不再 skip
 ### 2. 看一眼发布有没有正常出门
 
 ```powershell
-gh release view v0.1.0 --repo ana52070/museai-acp
+gh release view v0.1.1 --repo ana52070/museai-acp
 ```
 
-如果第三节的 CI 徽章是绿的就说明 9 格矩阵全过。
+我已经核过了：assets 只有 `museai_acp-0.1.1-py3-none-any.whl` 和 `museai_acp-0.1.1.tar.gz` 两个，
+没有上次那个多余的 `default.gitignore`。CI 徽章是绿的就说明 9 格矩阵全过。
 
 ### 3. （可选）把这个项目挂到 PyPI
 
@@ -203,16 +204,24 @@ uv publish            # 需要 PyPI token
 ## 九、发布信息
 
 - 仓库：<https://github.com/ana52070/museai-acp>（public，MIT）
-- Release：<https://github.com/ana52070/museai-acp/releases/tag/v0.1.0>
-- CI：<https://github.com/ana52070/museai-acp/actions/runs/46486087555>（9 格矩阵 + build job，全绿）
+- **用 v0.1.1**：<https://github.com/ana52070/museai-acp/releases/tag/v0.1.1>
+- CI：<https://github.com/ana52070/museai-acp/actions/runs/46490349092>（9 格矩阵 + build job，全绿）
 - 构建产物（已挂在 Release 上）：
-  - `museai_acp-0.1.0-py3-none-any.whl`（57 954 字节）
-  - `museai_acp-0.1.0.tar.gz`（68 967 字节）
+  - `museai_acp-0.1.1-py3-none-any.whl`
+  - `museai_acp-0.1.1.tar.gz`
 
-顺手修了个发布流程的坑：hatchling 会往 `dist/` 里放一个内容为 `*` 的占位 `.gitignore`，
-release workflow 原来的 `files: dist/*` 把它当成产物一起传了，于是 v0.1.0 上多出一个
-`default.gitignore` 附件。已把 glob 收窄成 `dist/*.whl` + `dist/*.tar.gz`，并打开
-`fail_on_unmatched_files`（这样以后改名会直接报错，而不是静默传空），删掉了那个附件并重跑验证通过。
+### 为什么有 v0.1.1
+
+打完 v0.1.0 之后我做最后一遍自查，发现两个**都属于发布环节**的问题，不想把坏包留成唯一可下的东西，
+所以补了一版：
+
+| 问题 | 现象 | 修法 |
+| :--- | :--- | :--- |
+| `print-codeg-config` 输出 Codeg 不接受的形状 | 生成 `{"binary": {"<platform>": {"command": ...}}}`，Codeg 接口回 HTTP 422 `missing field 'archive'`。改给裸包名又因为没上 PyPI 在 preflight 报 "not found in the package registry" | 改成 `{"uvx": {"package": "<本地路径>", "cmd": "museai-acp"}}`，也就是我在 E2E 里真正注册成功的那种形状；并加 `tests/test_cli.py` 把这两个坑都钉死 |
+| Release 里混进垃圾附件 | hatchling 会往 `dist/` 放一个内容为 `*` 的占位 `.gitignore`，`files: dist/*` 把它一起传了，v0.1.0 上多了个 `default.gitignore` | glob 收窄成 `dist/*.whl` + `dist/*.tar.gz`，并打开 `fail_on_unmatched_files`（以后改名会报错而不是静默传空），删附件重跑验证通过 |
+
+**v0.1.1 与 v0.1.0 的 ACP 服务、传输、热池、解析器、工具、安全层代码完全一致**，只动了 CLI 的配置
+生成和发布流程。测试数从 162 涨到 170（新增的 8 个就是钉这两个坑的）。
 
 ---
 

@@ -1,8 +1,11 @@
 # museai-acp v0.1.1
 
-**First public release.** An ACP (Agent Client Protocol) adapter that puts your own
+**First public release, second cut.** An ACP (Agent Client Protocol) adapter that puts your own
 [muse.ai](https://muse.ai) personal agent inside Codeg and Zed — single process, no public
 tunnel, no headless browser.
+
+> **Use this release, not v0.1.0.** v0.1.0's `print-codeg-config` emitted a Codeg distribution the API
+> rejects, so its generated config would not register. See *Fixed since v0.1.0* below.
 
 > Not to be confused with [`BrokkAi/muse-acp`](https://github.com/BrokkAi/muse-acp), which adapts
 > **Meta Muse Code** (a terminal coding tool). This project adapts **Meta `muse.ai`**, the personal
