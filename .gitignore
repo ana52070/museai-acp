@@ -49,6 +49,9 @@ logs/
 recordings/
 *.har
 
+# --- kept on purpose: trimmed E2E evidence -----------------------------------
+!docs/e2e-evidence/*.log
+
 # --- editors / OS ------------------------------------------------------------
 .vscode/
 .idea/

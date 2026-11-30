@@ -1,0 +1,69 @@
+﻿{
+  "tool": "museai-acp",
+  "version": "0.1.0",
+  "python": "3.12.13",
+  "platform": "Windows 11 (win32)",
+  "ok": true,
+  "summary": {
+    "pass": 10,
+    "fail": 0,
+    "skip": 1
+  },
+  "checks": [
+    {
+      "name": "acp_sdk",
+      "status": "pass",
+      "detail": "agent-client-protocol present, PROTOCOL_VERSION=1"
+    },
+    {
+      "name": "jsonrpc_framing",
+      "status": "pass",
+      "detail": "framed into 211 bytes, embedded newlines escaped, round-trip ok"
+    },
+    {
+      "name": "stream_parser",
+      "status": "pass",
+      "detail": "6 parser cases passed"
+    },
+    {
+      "name": "path_sandbox",
+      "status": "pass",
+      "detail": "inside=True traversal_blocked=True absolute_blocked=True symlink_blocked=True"
+    },
+    {
+      "name": "command_policy",
+      "status": "pass",
+      "detail": "4 allowed / 7 blocked as expected"
+    },
+    {
+      "name": "approval_policy",
+      "status": "pass",
+      "detail": "read_only mode refuses writes; ask mode prompts"
+    },
+    {
+      "name": "unified_diff",
+      "status": "pass",
+      "detail": "unified diff headers and hunks are correct"
+    },
+    {
+      "name": "output_truncation",
+      "status": "pass",
+      "detail": "10000 chars clipped to 1000"
+    },
+    {
+      "name": "mock_tool_loop",
+      "status": "pass",
+      "detail": "4-step tool loop completed and thread cleaned up"
+    },
+    {
+      "name": "muse_cli",
+      "status": "pass",
+      "detail": "gateway symbols present: Gateway, AuthError, GatewayError, load_cookies"
+    },
+    {
+      "name": "muse_login",
+      "status": "skip",
+      "detail": "no usable credentials at C:\\Users\\Administrator\\.config\\muse-cli\\cookies.txt (missing). Run `museai-acp login` to use real muse.ai; --mock needs none."
+    }
+  ]
+}

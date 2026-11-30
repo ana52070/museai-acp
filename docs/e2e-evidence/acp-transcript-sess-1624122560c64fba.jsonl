@@ -1,0 +1,34 @@
+{"v":1,"kind":"header","agent":"custom:museai-acp","session_id":"sess-1624122560c64fba","cwd":"C:\\Users\\Administrator\\AppData\\Roaming\\app.codeg\\chat-sessions\\2026-11-30\\65a514f538084d40b47962fcddaf6fc2","started_at_ms":1796062775822}
+{"t":1796063005719,"k":"prompt","p":[{"type":"text","text":"创建 demo.py 打印 hello from museai-acp，然后运行它并汇报输出"}]}
+{"t":1796063005948,"k":"update","p":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"I'll do this in three steps: list the directory, create `demo.py`, then run it.\n\nFirst, the current directory:\n\n"}}}
+{"t":1796063006012,"k":"update","p":{"sessionUpdate":"tool_call","toolCallId":"call-eecd1683e05b","title":"List .","name":"list_files","kind":"read","rawInput":{"path":".","max_depth":2}}}
+{"t":1796063006012,"k":"update","p":{"sessionUpdate":"tool_call_update","toolCallId":"call-eecd1683e05b","status":"in_progress"}}
+{"t":1796063006017,"k":"update","p":{"sessionUpdate":"tool_call_update","toolCallId":"call-eecd1683e05b","status":"completed","content":[{"type":"content","content":{"type":"text","text":".: empty directory (after ignoring noise dirs)"}}],"rawOutput":{"output":".: empty directory (after ignoring noise dirs)","ok":true}}}
+{"t":1796063006169,"k":"update","p":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Directory listed. Now creating `demo.py`:\n\n"}}}
+{"t":1796063006295,"k":"update","p":{"sessionUpdate":"tool_call","toolCallId":"call-fd06b7398676","title":"Create demo.py","name":"edit_file","kind":"edit","rawInput":{"path":"demo.py","old_text":"","new_text":"print('hello museai-acp')\n","create_if_missing":true}}}
+{"t":1796063021298,"k":"update","p":{"sessionUpdate":"tool_call_update","toolCallId":"call-fd06b7398676","status":"in_progress"}}
+{"t":1796063021300,"k":"update","p":{"sessionUpdate":"tool_call_update","toolCallId":"call-fd06b7398676","status":"completed","content":[{"type":"diff","path":"demo.py","newText":"print('hello museai-acp')\n"}],"rawOutput":{"output":"created demo.py (+1 -0 lines)","ok":true}}}
+{"t":1796063021461,"k":"update","p":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n\n```diff\n--- /dev/null\n+++ b/demo.py\n@@ -0,0 +1 @@\n+print('hello museai-acp')\n```\n`demo.py` is written. Running it to verify:\n\n"}}}
+{"t":1796063021555,"k":"update","p":{"sessionUpdate":"tool_call","toolCallId":"call-2e8a6cc7b598","title":"Run: python demo.py","name":"run_shell","kind":"execute","rawInput":{"command":"python demo.py","timeout_sec":30}}}
+{"t":1796063031352,"k":"update","p":{"sessionUpdate":"tool_call_update","toolCallId":"call-2e8a6cc7b598","status":"in_progress"}}
+{"t":1796063031450,"k":"update","p":{"sessionUpdate":"tool_call_update","toolCallId":"call-2e8a6cc7b598","status":"completed","content":[{"type":"content","content":{"type":"text","text":"hello museai-acp"}}],"rawOutput":{"output":"hello museai-acp","ok":true}}}
+{"t":1796063031763,"k":"update","p":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done.\n\n1. Listed the working directory.\n2. Created `demo.py` with `print('hello museai-acp')`.\n3. Ran it successfully — output should read `hello museai-acp`.\n\nThis whole exchange was served by the offline mock upstream, so no muse.ai quota was used."}}}
+{"t":1796063031794,"k":"turn_end","p":{"stopReason":"end_turn","durationMs":26073}}
+{"t":1796063176000,"k":"prompt","p":[{"type":"text","text":"/status"}]}
+{"t":1796063176002,"k":"update","p":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"**museai-acp status**\n\n- mode: `local_coding`\n- approval: `ask`\n- warm pool: target=1 ready=1 loaned=0 pending=0 created=2 deleted=0 failures=0\n- upstream: `mock`\n- authenticated: `True` — mock upstream (offline, no muse.ai account needed)\n- cwd: `C:\\Users\\Administrator\\AppData\\Roaming\\app.codeg\\chat-sessions\\2026-11-30\\65a514f538084d40b47962fcddaf6fc2`\n- scratch thread: `mock-1f1fdb58a53f` (warm start: False)\n- vm: `mock-vm`"}}}
+{"t":1796063176002,"k":"turn_end","p":{"stopReason":"end_turn","durationMs":1}}
+{"t":1796063194865,"k":"prompt","p":[{"type":"text","text":"/mode"}]}
+{"t":1796063194866,"k":"update","p":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Usage: `/mode local_coding|cloud_muse` (current: `local_coding`)"}}}
+{"t":1796063194866,"k":"turn_end","p":{"stopReason":"end_turn","durationMs":1}}
+{"t":1796063215126,"k":"prompt","p":[{"type":"text","text":"/help"}]}
+{"t":1796063215126,"k":"update","p":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"**museai-acp commands**\n\n- `/mode` — Switch mode: /mode local_coding | cloud_muse\n- `/status` — Show mode, approval policy, warm pool and login state\n- `/clear-pool` — Delete warm threads and rebuild the pool\n- `/help` — List available slash commands\n\nModes: `local_coding` uses the four local tools in your workspace; `cloud_muse` passes everything to the muse.ai cloud agent.\nApproval: `ask` prompts for writes and general shell commands, `read_only` refuses them, `auto` allows everything."}}}
+{"t":1796063215127,"k":"turn_end","p":{"stopReason":"end_turn","durationMs":1}}
+{"t":1796063233135,"k":"prompt","p":[{"type":"text","text":"/mode cloud_muse"}]}
+{"t":1796063233138,"k":"update","p":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Switched to **cloud_muse**. Local tools are disabled; the muse.ai cloud agent handles the work."}}}
+{"t":1796063233138,"k":"turn_end","p":{"stopReason":"end_turn","durationMs":2}}
+{"t":1796063259374,"k":"prompt","p":[{"type":"text","text":"/mode local_coding"}]}
+{"t":1796063259376,"k":"update","p":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Switched to **local_coding**. Local tools are now available."}}}
+{"t":1796063259376,"k":"turn_end","p":{"stopReason":"end_turn","durationMs":1}}
+{"t":1796063272560,"k":"prompt","p":[{"type":"text","text":"/status"}]}
+{"t":1796063272561,"k":"update","p":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"**museai-acp status**\n\n- mode: `local_coding`\n- approval: `ask`\n- warm pool: target=1 ready=1 loaned=0 pending=0 created=2 deleted=0 failures=0\n- upstream: `mock`\n- authenticated: `True` — mock upstream (offline, no muse.ai account needed)\n- cwd: `C:\\Users\\Administrator\\AppData\\Roaming\\app.codeg\\chat-sessions\\2026-11-30\\65a514f538084d40b47962fcddaf6fc2`\n- scratch thread: `mock-1f1fdb58a53f` (warm start: False)\n- vm: `mock-vm`"}}}
+{"t":1796063272561,"k":"turn_end","p":{"stopReason":"end_turn","durationMs":1}}

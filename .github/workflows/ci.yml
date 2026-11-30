@@ -59,6 +59,9 @@ jobs:
           path: selftest.json
           if-no-files-found: ignore
 
+      - name: E2E replay (offline mock, no account needed)
+        run: uv run --python ${{ matrix.python }} python scripts/e2e_codeg_browser.py
+
   build:
     name: Build distributions
     runs-on: ubuntu-latest

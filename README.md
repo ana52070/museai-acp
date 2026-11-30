@@ -111,7 +111,7 @@ museai-acp --selftest     # offline checks: framing, parser, sandbox, policy, mo
 museai-acp --mock
 ```
 
-The mock upstream drives the full protocol — streaming text, tool cards, permission prompts — with no network at all. Ideal for wiring up a client before you log in.
+The mock upstream drives the full protocol — streaming text, tool cards, permission prompts — with no network at all. Ideal for wiring up a client before you log in. The recorded end-to-end run against Codeg's real client code path is in [`E2E_TEST_REPORT.md`](E2E_TEST_REPORT.md), and `scripts/e2e_codeg_browser.py` replays it as assertions.
 
 ---
 
@@ -242,7 +242,12 @@ uv sync --all-extras
 uv run ruff check .
 uv run pytest -v
 uv run museai-acp --selftest
+uv run python scripts/e2e_codeg_browser.py   # offline E2E replay, no account needed
 ```
+
+Current state on the published tree: `ruff` clean, **162** tests passing, `--selftest` `ok: true`
+(10 pass / 1 skip — the skip is the live-login check, which needs credentials), and the E2E replay
+at **37/37**. See [`E2E_TEST_REPORT.md`](E2E_TEST_REPORT.md).
 
 Layout:
 
@@ -259,6 +264,8 @@ src/museai_acp/
   mock_gateway.py  offline upstream for tests and UI work
   config.py        environment configuration
   selftest.py      --selftest checks
+scripts/
+  e2e_codeg_browser.py  executable form of the E2E report
 ```
 
 ## License
