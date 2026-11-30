@@ -13,7 +13,7 @@
 | 自动化验证（lint / 单测 / 自检 / E2E 回放） | **全绿** |
 | Codeg 真实客户端端到端（离线 `--mock`） | **4 个场景全过**，11 张截图 + 原始报文留证 |
 | 真实 muse.ai 账号联调 | **跳过**（无凭据），需要你早上跑一次 |
-| GitHub 发布 | **已推送** `ana52070/museai-acp` + Release `v0.1.0`（见第四节） |
+| GitHub 发布 | **已推送** `ana52070/museai-acp`，CI 9 格全绿，Release `v0.1.0` 已带产物出门 |
 
 一句话：**产品是能用的，缺的只是「用真账号打一次」这一步验证。**
 
@@ -202,15 +202,15 @@ uv publish            # 需要 PyPI token
 
 - 仓库：<https://github.com/ana52070/museai-acp>（public，MIT）
 - Release：<https://github.com/ana52070/museai-acp/releases/tag/v0.1.0>
-- 构建产物：`museai_acp-0.1.0-py3-none-any.whl`、`museai_acp-0.1.0.tar.gz`
+- CI：<https://github.com/ana52070/museai-acp/actions/runs/46486087555>（9 格矩阵 + build job，全绿）
+- 构建产物（已挂在 Release 上）：
+  - `museai_acp-0.1.0-py3-none-any.whl`（57 954 字节）
+  - `museai_acp-0.1.0.tar.gz`（68 967 字节）
 
-如果推送那一步在你网络环境下失败了（`gh` 是已登录 `ana52070` 的，理论不会），手动补三行：
-
-```powershell
-git remote add origin https://github.com/ana52070/museai-acp.git
-git push -u origin main --tags
-gh release create v0.1.0 --repo ana52070/museai-acp --title "museai-acp v0.1.0" --notes-file RELEASE_NOTES_v0.1.0.md dist/*
-```
+顺手修了个发布流程的坑：hatchling 会往 `dist/` 里放一个内容为 `*` 的占位 `.gitignore`，
+release workflow 原来的 `files: dist/*` 把它当成产物一起传了，于是 v0.1.0 上多出一个
+`default.gitignore` 附件。已把 glob 收窄成 `dist/*.whl` + `dist/*.tar.gz`，并打开
+`fail_on_unmatched_files`（这样以后改名会直接报错，而不是静默传空），删掉了那个附件并重跑验证通过。
 
 ---
 

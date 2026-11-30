@@ -24,6 +24,9 @@ Client under test: **Codeg 0.50.1** (`E:\codeg\codeg.exe`, web UI `http://127.0.
 
 Screenshots: `docs/e2e-screenshots/` · raw wire evidence: `docs/e2e-evidence/`
 
+Scenarios 2–4 are also committed as executable assertions in
+`scripts/e2e_codeg_browser.py` and run on all nine CI matrix cells; see §6.
+
 ---
 
 ## 1. Agent registration and preflight
@@ -159,7 +162,9 @@ for the mock, so a real user cannot be misled into thinking they are logged in.
 Two scripted probes were run against the real adapter as a stdio subprocess, exactly as Codeg drives it.
 They are not part of the `pytest` suite because they assert on OS-level process behaviour and exit codes
 rather than library behaviour, but they are committed and CI runs them:
-`scripts/e2e_codeg_browser.py` replays all four scenarios on every matrix cell (`37 passed, 0 failed`).
+`scripts/e2e_codeg_browser.py` replays all four scenarios on every matrix cell. On the machine that
+recorded this run it reports `37 passed, 0 failed`; a CI runner has no Codeg transcript on disk, so
+scenario 4 reports `SKIP` there and the total is `28 passed, 0 failed, 1 skipped`.
 
 ### 4a. Graceful EOF shutdown
 
