@@ -1,0 +1,257 @@
+# museai-acp
+
+**把你的 `muse.ai` 个人 Agent 接进 [Codeg](https://github.com/spacering-net/codeg) 和 [Zed](https://zed.dev/acp) 的 ACP（Agent Client Protocol）适配器 —— 单进程、零公网隧道、零无头浏览器。**
+
+`museai-acp` 复用 [nikships/muse-cli](https://github.com/nikships/muse-cli) 的 Noise-XX WebSocket 传输层，借鉴 [www222fff/muse2api](https://github.com/www222fff/muse2api) 的热会话池思路，通过 stdio 讲 ACP v1。你得到接近即时的响应（预热线程约 5 秒，而不是冷启动的 20–40 秒），花的是**你自己账号**的**你自己额度**。
+
+> ⚠️ **不要和 [`BrokkAi/muse-acp`](https://github.com/BrokkAi/muse-acp) 混淆。** 那个项目适配的是 **Meta Muse Code**（终端编程工具）；本项目适配的是 **Meta `muse.ai`**（个人 AI Agent 平台）。上游不同、认证不同、能力不同 —— 两者除了都输出 ACP 之外没有关系。
+
+---
+
+## 两种模式
+
+| 模式 | 谁在干活 | 本地工具 | muse.ai 云端能力 |
+| :--- | :--- | :--- | :--- |
+| **`local_coding`**（默认） | 你和 muse.ai Agent 对话，但所有文件与 shell 操作都通过 4 个沙箱工具**在你本机**执行 | ✅ `list_files`、`read_file`、`edit_file`、`run_shell` | ❌ 提示词中明确禁止 |
+| **`cloud_muse`** | 纯透传：由原生云端 Agent 自己完成 | ❌ | ✅ 云端浏览、Muse Mail、Goals/Tasks、生图生视频 |
+
+三种审批策略：
+
+| `approval_mode` | 读取 | 白名单只读命令 | 写文件 | 其他 shell |
+| :--- | :--- | :--- | :--- | :--- |
+| **`ask`**（默认） | 自动 | 自动 | **弹窗询问** | **弹窗询问** |
+| `read_only` | 自动 | 自动 | 直接拒绝 | 直接拒绝 |
+| `auto` | 自动 | 自动 | 自动 | 自动 |
+
+---
+
+## 架构
+
+```mermaid
+flowchart LR
+  subgraph client["ACP 客户端（Codeg / Zed）"]
+    UI["聊天界面<br/>工具卡片 · 权限弹窗"]
+  end
+
+  subgraph proc["museai-acp（单进程）"]
+    direction TB
+    ACP["acp_server.py<br/>ACP v1 over stdio<br/>JSON-RPC 2.0"]
+    PIPE["parser.py<br/>流式 &lt;muse_tool&gt; 解析"]
+    POOL["thread_pool.py<br/>热会话池（0-2）"]
+    SAFE["security.py<br/>realpath 沙箱<br/>命令白名单"]
+    TOOLS["tools.py<br/>4 个原子工具<br/>Unified Diff"]
+    TX["transport.py<br/>最小间隔 · 错误分级"]
+  end
+
+  subgraph up["上游"]
+    GATE["muse-cli 网关<br/>Noise-XX over WSS"]
+    MUSE["muse.ai 个人 Agent<br/>（你的账号、你的额度）"]
+  end
+
+  UI <-->|stdout: JSON-RPC<br/>stderr: 日志| ACP
+  ACP --> PIPE
+  ACP --> POOL
+  ACP --> SAFE --> TOOLS
+  POOL --> TX
+  ACP --> TX
+  TX -->|protobuf 帧| GATE --> MUSE
+```
+
+### 热会话池原理
+
+muse.ai 新开 thread 的首个响应要 20–40 秒，已预热的只要约 5 秒。因此 `museai-acp` 启动后异步创建 `MUSEAI_WARM_POOL_SIZE`（默认 1，上限 2）个临时 side chat，各发一条极短的初始化消息并丢弃回复。客户端 `session/new` 时立刻分配一个热 thread，同时后台补齐。**所有由本适配器创建的 thread 都会在 `session/close` 或进程退出时删除**，不会污染你真实的 muse.ai 对话列表。
+
+### 为什么用工具标签而不是云端沙箱
+
+`local_coding` 模式下，系统提示词要求 muse.ai Agent 把本地操作表达为 XML 标签：
+
+```xml
+<muse_tool name="edit_file">{"path": "hello.py", "old_text": "", "new_text": "print('hi')\n", "create_if_missing": true}</muse_tool>
+```
+
+`parser.py` 是流式状态机而非正则：它会**扣留**任何还可能长成 `<muse_tool` 的尾巴，因此半截标签永远不会闪现到聊天正文里；解析完成后作为真正的 `tool_call` 推送，写文件前附带 Unified Diff 供审批。
+
+---
+
+## 安装
+
+需要 **Python 3.11+** 与 [`uv`](https://docs.astral.sh/uv/)。
+
+```bash
+uv tool install museai-acp
+uv tool install muse-cli      # 真实上游需要；`museai-acp login` 会调用它
+```
+
+### 登录
+
+```bash
+museai-acp login          # 封装 `muse-cli auth export`，再用 `muse-cli status` 校验
+```
+
+复用 `~/.config/muse-cli/cookies.txt`（Windows 为 `%USERPROFILE%\.config\muse-cli\`）—— 整个项目没有任何无头浏览器。
+
+### 自检
+
+```bash
+museai-acp --selftest     # 离线校验：帧格式、解析器、沙箱、策略、Mock 闭环
+```
+
+输出 JSON，失败时退出码非零，**不需要账号**。
+
+### 无账号试用
+
+```bash
+museai-acp --mock
+```
+
+Mock 上游能在完全离线下驱动整套协议 —— 流式文本、工具卡片、权限弹窗 —— 特别适合在登录前先把客户端配好。
+
+---
+
+## 客户端接入
+
+### Codeg
+
+```bash
+museai-acp print-codeg-config           # 真实 muse.ai
+museai-acp print-codeg-config --mock    # 无账号版本
+```
+
+把输出粘贴到 **Codeg → Settings → Agents → Add custom agent → JSON**：
+
+```json
+{
+  "id": "museai-acp",
+  "name": "museai-acp (muse.ai)",
+  "description": "ACP adapter for Meta muse.ai personal agents.",
+  "version": "0.1.0",
+  "distribution": {
+    "binary": {
+      "windows-x86_64": { "command": "C:\\Users\\you\\.local\\bin\\museai-acp.exe", "args": [] },
+      "linux-x86_64":   { "command": "/home/you/.local/bin/museai-acp", "args": [] },
+      "darwin-aarch64": { "command": "/Users/you/.local/bin/museai-acp", "args": [] },
+      "darwin-x86_64":  { "command": "/Users/you/.local/bin/museai-acp", "args": [] }
+    }
+  }
+}
+```
+
+然后打开一个文件夹、用该 Agent 新建会话，界面上应出现 **Mode** 与 **Approval** 下拉框。
+
+### Zed
+
+在 `~/.config/zed/settings.json` 中：
+
+```json
+{
+  "agent_servers": {
+    "museai-acp": {
+      "command": "museai-acp",
+      "args": [],
+      "env": { "MUSEAI_WARM_POOL_SIZE": "1" }
+    }
+  }
+}
+```
+
+### 其他 ACP 客户端
+
+把 `museai-acp` 设为 agent 命令即可。它讲 ACP v1 over stdio：stdout 上是每行一条 JSON-RPC 2.0，所有日志走 stderr。
+
+---
+
+## 配置项
+
+全部通过环境变量配置，可直接放进客户端的 `env` 块。
+
+| 变量 | 默认值 | 含义 |
+| :--- | :--- | :--- |
+| `MUSEAI_MODE` | `local_coding` | 初始模式：`local_coding` 或 `cloud_muse`。 |
+| `MUSEAI_APPROVAL_MODE` | `ask` | 初始审批策略：`ask`、`read_only`、`auto`。 |
+| `MUSEAI_WARM_POOL_SIZE` | `1` | 预热线程数。`0` 关闭，最大 `2`。 |
+| `MUSEAI_WARM_POOL_IDLE_TTL_SEC` | `600` | 热线程空闲回收时间。 |
+| `MUSEAI_WARM_POOL_READY_TIMEOUT_SEC` | `90` | 单次预热的超时。 |
+| `MUSEAI_MIN_INTERVAL_MS` | `800` | 上游请求最小间隔（防风控）。 |
+| `MUSEAI_MAX_TOOL_STEPS` | `12` | 单轮工具调用上限，超限即停止。 |
+| `MUSEAI_READ_LIMIT_BYTES` | `65536` | `read_file` 单次返回上限。 |
+| `MUSEAI_SHELL_OUTPUT_LIMIT` | `8000` | shell 合并输出字符上限。 |
+| `MUSEAI_SHELL_TIMEOUT_SEC` | `60` | `run_shell` 超时上限。 |
+| `MUSEAI_LIST_MAX_DEPTH` | `3` | `list_files` 深度上限。 |
+| `MUSEAI_REPLY_TIMEOUT_SEC` | `240` | 等待完整回复的最长时间。 |
+| `MUSEAI_FIRST_TOKEN_TIMEOUT_SEC` | `120` | 等待**首个**响应的最长时间。 |
+| `MUSEAI_REPLY_POLL_SEC` | `1.0` | 流式期间的历史轮询间隔。 |
+| `MUSEAI_ALLOW_OUTSIDE_CWD` | `false` | 沙箱逃生舱。请保持关闭。 |
+| `MUSEAI_MOCK` | `false` | 等同 `--mock`。 |
+| `MUSEAI_LOG_LEVEL` | `INFO` | `DEBUG`、`INFO`、`WARNING`、`ERROR`。 |
+| `MUSE_COOKIES_FILE` | muse-cli 默认 | 覆盖 cookie 文件路径。 |
+| `MUSE_CLI_CONFIG_DIR` | `~/.config/muse-cli` | 覆盖 muse-cli 配置目录。 |
+
+### 斜杠命令
+
+| 命令 | 作用 |
+| :--- | :--- |
+| `/mode local_coding` \| `/mode cloud_muse` | 会话内切换模式。 |
+| `/status` | 模式、审批策略、热池计数、登录态、cwd。 |
+| `/clear-pool` | 删除热线程并重建池。 |
+| `/help` | 列出命令。 |
+
+---
+
+## 安全模型
+
+* **路径沙箱**：每个路径先 `os.path.realpath` 解析，必须位于会话 `cwd` 之内。`../` 穿越与指向外部的符号链接都会被拒绝 —— 校验发生在链接解析**之后**，所以链接无法用来逃逸。
+* **只读命令白名单**：`ls`、`cat`、`git status`、`python --version` 等在 `ask` 模式下自动放行。任何含 `|`、`;`、`&&`、`>`、`$()` 或反引号的命令**永不**自动放行，因此白名单首词无法被塞进复合命令里偷跑。
+* **写前审批**：`edit_file` 会先算出 Unified Diff，作为 `session/request_permission` 的内容**先给用户看**，用户允许后才落盘。
+* **凭证零暴露**：任何 cookie / token 都不会被读进提示词、写进日志或发给客户端。`--selftest` 只报告凭证**是否存在**，绝不输出内容。
+* **破坏半径可控**：单轮工具调用有上限，shell 输出首尾截断，超时或取消时按进程树杀子进程。
+
+---
+
+## 风险与使用边界 —— 请务必阅读
+
+`museai-acp` 通过**非官方、逆向得到的网关**（经 `muse-cli`）访问 muse.ai。这意味着：
+
+* **仅限个人低频交互使用。** 它面向一个人驱动一个账号的交互场景。不要用于批处理、多用户服务或生产自动化后端。
+* **不要高频刷量。** 默认值刻意保守：单并发、800 ms 最小间隔、鉴权失败不死循环重试。调高这些值可能导致限流或账号风险。
+* **随时可能失效。** muse.ai 可能更改协议或封堵该方式。本项目与 Meta、muse.ai 均无关联、无背书。
+* **额度由你承担。** 每次提问消耗你自己账号的配额。
+* **沙箱保护的是你的文件系统，不是你的账号。** 路径与命令护栏限制**模型**在本地能做什么，并不能让上游服务变得可信。
+* **`auto` 就是全自动。** 该模式下模型可以不经询问写文件、跑命令。只在可信的临时目录里使用。
+
+如果这些限制不符合你的场景，请使用官方支持的 Provider。
+
+---
+
+## 开发
+
+```bash
+git clone https://github.com/ana52070/museai-acp
+cd museai-acp
+uv sync --all-extras
+uv run ruff check .
+uv run pytest -v
+uv run museai-acp --selftest
+```
+
+目录结构：
+
+```
+src/museai_acp/
+  cli.py           入口与子命令
+  acp_server.py    ACP v1 生命周期、模式、审批、工具循环
+  transport.py     muse-cli Noise 网关的薄适配层
+  thread_pool.py   热会话池与清理保证
+  parser.py        流式 <muse_tool> 解析器
+  tools.py         4 个工具 + Unified Diff
+  security.py      路径沙箱、命令白名单、策略判定
+  prompts.py       local_coding / cloud_muse 系统提示词
+  mock_gateway.py  离线上游（测试与 UI 联调）
+  config.py        环境变量配置
+  selftest.py      --selftest 检查
+```
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。
+
+English docs: [README.md](README.md)

@@ -1,0 +1,69 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. v0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --all-extras
+
+      - name: Verify the tag matches the package version
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          PKG_VERSION=$(uv run python -c "import museai_acp; print(museai_acp.__version__)")
+          echo "tag=$TAG package=$PKG_VERSION"
+          if [ "v$PKG_VERSION" != "$TAG" ]; then
+            echo "::error::tag $TAG does not match package version v$PKG_VERSION"
+            exit 1
+          fi
+
+      - name: Lint and test before releasing
+        run: |
+          uv run ruff check .
+          uv run pytest -q
+
+      - name: Self-test
+        run: uv run museai-acp --selftest
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: museai-acp ${{ github.event.inputs.tag || github.ref_name }}
+          body_path: RELEASE_NOTES_v0.1.0.md
+          files: dist/*
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: false
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist/

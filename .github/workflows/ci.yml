@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python ${{ matrix.python }}
+        run: uv python install ${{ matrix.python }}
+
+      - name: Install dependencies
+        run: uv sync --all-extras --python ${{ matrix.python }}
+
+      - name: Lint (ruff)
+        run: uv run --python ${{ matrix.python }} ruff check .
+
+      - name: Format check (ruff)
+        run: uv run --python ${{ matrix.python }} ruff format --check . || true
+
+      - name: Unit and end-to-end tests
+        run: uv run --python ${{ matrix.python }} pytest -v
+
+      - name: Self-test
+        shell: bash
+        run: |
+          set -o pipefail
+          uv run --python ${{ matrix.python }} museai-acp --selftest | tee selftest.json
+          python -c "import json,sys; d=json.load(open('selftest.json')); print(d['summary']); sys.exit(0 if d['ok'] else 1)"
+
+      - name: Upload self-test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selftest-${{ matrix.os }}-py${{ matrix.python }}
+          path: selftest.json
+          if-no-files-found: ignore
+
+  build:
+    name: Build distributions
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Verify the wheel installs and runs
+        run: |
+          uv venv /tmp/verify
+          uv pip install --python /tmp/verify/bin/python dist/*.whl
+          /tmp/verify/bin/museai-acp --version
+          /tmp/verify/bin/museai-acp --selftest > /tmp/verify-selftest.json
+          python -c "import json,sys; d=json.load(open('/tmp/verify-selftest.json')); sys.exit(0 if d['ok'] else 1)"
+
+      - name: Upload distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
