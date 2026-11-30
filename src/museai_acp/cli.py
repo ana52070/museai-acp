@@ -165,48 +165,31 @@ def resolve_executable() -> str:
     candidate = shutil.which(PROG)
     if candidate:
         return str(Path(candidate).resolve())
-    return f"{sys.executable} -m museai_acp"
-
-
-def current_platform_key() -> str:
-    """Codeg's distribution key for the platform we are running on."""
-    import platform
-
-    system = platform.system().lower()
-    machine = platform.machine().lower()
-
-    if system == "windows":
-        return "windows-x86_64"
-    if system == "darwin":
-        return "darwin-aarch64" if machine in {"arm64", "aarch64"} else "darwin-x86_64"
-    if machine in {"aarch64", "arm64"}:
-        return "linux-aarch64"
-    return "linux-x86_64"
+    return f"{sys.executable} -m {PROG.replace('-', '_')}"
 
 
 def codeg_config(*, mock: bool = False, cwd: str | None = None) -> dict:
     """A Codeg custom-agent spec for this adapter.
 
-    Codeg's custom agent form wants a JSON object with a ``distribution``
-    section; ``binary`` is the right kind for a locally installed launcher.
+    Codeg's custom-agent form takes a ``distribution`` with one of three shapes:
+    ``uvx``, ``npx`` or ``binary``. ``binary`` requires an ``archive`` URL —
+    a bare local ``command`` is rejected by the API with HTTP 422 (``missing
+    field `archive` ``), which is exactly what an early version of this
+    function emitted. ``uvx`` with a local path preflights clean and is what
+    the recorded E2E run used, so that is what we generate.
 
-    Only the platform this ran on is filled in. Emitting this machine's path
-    under every platform key would produce a config that silently fails on any
-    other machine, so the others are left for the user to fill in if needed.
+    The path is this installation's, not a registry name: the package is not on
+    PyPI, so ``uvx`` would otherwise fail with "was not found in the package
+    registry". ``cmd`` names the executable uvx should run from the resolved
+    environment, and ``args`` carries ``--mock`` when asked.
     """
-    executable = resolve_executable()
-    command = executable
-    args: list[str] = []
-    if " " in executable and not Path(executable).exists():
-        # The fallback form is "<python> -m museai_acp"; split it into argv.
-        parts = executable.split()
-        command, args = parts[0], parts[1:]
-    if mock:
-        args = [*args, "--mock"]
+    project_root = _project_root()
+    package = str(project_root) if project_root is not None else PROG
+    args = ["--mock"] if mock else []
 
     spec = {
-        "id": "museai-acp",
-        "name": "museai-acp (muse.ai)" if not mock else "museai-acp (mock)",
+        "id": PROG,
+        "name": f"{PROG} (muse.ai)" if not mock else f"{PROG} (mock)",
         "description": (
             "ACP adapter for Meta muse.ai personal agents. Local coding tools in "
             "your workspace, or pass-through to the native cloud agent."
@@ -215,8 +198,11 @@ def codeg_config(*, mock: bool = False, cwd: str | None = None) -> dict:
         ),
         "version": __version__,
         "distribution": {
-            "binary": {
-                current_platform_key(): {"command": command, "args": args},
+            "uvx": {
+                "package": package,
+                "cmd": PROG,
+                "args": args,
+                "env": {},
             }
         },
     }
@@ -225,11 +211,28 @@ def codeg_config(*, mock: bool = False, cwd: str | None = None) -> dict:
     return spec
 
 
+def _project_root() -> Path | None:
+    """The checkout this launcher belongs to, if it is running from one.
+
+    Installed from a wheel there is no project root, and the spec falls back to
+    the bare package name; from a checkout we emit the absolute path, because
+    that is the only form Codeg's preflight can resolve for an unpublished
+    package.
+    """
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        if (parent / "pyproject.toml").is_file() and (parent / "src").is_dir():
+            return parent
+    return None
+
+
 def cmd_print_codeg_config(args: argparse.Namespace) -> int:
     spec = codeg_config(mock=args.mock)
     print(json.dumps(spec, indent=2))
     print(
         "\nPaste this into Codeg: Settings -> Agents -> Add custom agent -> JSON.\n"
+        "The `uvx` distribution points at this checkout, with `cmd` naming the\n"
+        "executable uvx should run from it.\n"
         f"Executable resolved to: {resolve_executable()}\n"
         "Tip: `museai-acp print-codeg-config --mock` gives a no-account version "
         "for UI testing.",

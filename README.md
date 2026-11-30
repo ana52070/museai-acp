@@ -131,24 +131,32 @@ museai-acp print-codeg-config           # real muse.ai
 museai-acp print-codeg-config --mock    # no-account version
 ```
 
-Paste the output into **Codeg → Settings → Agents → Add custom agent → JSON**:
+Paste the output into **Codeg → Settings → Agents → Add custom agent → JSON**. It looks like this:
 
 ```json
 {
   "id": "museai-acp",
   "name": "museai-acp (muse.ai)",
-  "description": "ACP adapter for Meta muse.ai personal agents.",
+  "description": "ACP adapter for Meta muse.ai personal agents. …",
   "version": "0.1.0",
   "distribution": {
-    "binary": {
-      "windows-x86_64": { "command": "C:\\Users\\you\\.local\\bin\\museai-acp.exe", "args": [] },
-      "linux-x86_64":   { "command": "/home/you/.local/bin/museai-acp", "args": [] },
-      "darwin-aarch64": { "command": "/Users/you/.local/bin/museai-acp", "args": [] },
-      "darwin-x86_64":  { "command": "/Users/you/.local/bin/museai-acp", "args": [] }
+    "uvx": {
+      "package": "/path/to/your/museai-acp",
+      "cmd": "museai-acp",
+      "args": [],
+      "env": {}
     }
   }
 }
 ```
+
+Two things about that shape are deliberate, and both were learned the hard way during the recorded E2E run:
+
+* **`uvx`, not `binary`.** Codeg's `binary` distribution requires an `archive` URL; a bare local
+  `command` is rejected with HTTP 422 (`missing field 'archive'`).
+* **A path, not `museai-acp`.** The package is not on PyPI, so `uvx` given the bare name fails preflight
+  with *"museai-acp was not found in the package registry"*. `cmd` names the executable uvx should run
+  from the resolved environment.
 
 Then open a folder, start a session with that agent, and you should see **Mode** and **Approval** selectors.
 

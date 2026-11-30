@@ -39,7 +39,7 @@
 ```bash
 uv sync --all-extras
 uv run ruff check .                            # All checks passed!
-uv run pytest -q                               # 162 passed in 53.98s
+uv run pytest -q                               # 170 passed in 54.97s
 uv run museai-acp --selftest                   # ok: true  (10 pass / 0 fail / 1 skip)
 uv run python scripts/e2e_codeg_browser.py     # 37 passed, 0 failed, 0 skipped
 uv build                                       # wheel + sdist
@@ -48,7 +48,7 @@ uv build                                       # wheel + sdist
 `--selftest` 的 JSON 原文在 `docs/e2e-evidence/selftest.json`。11 项检查里唯一 skip 的是
 `muse_login`，因为 `~/.config/muse-cli/cookies.txt` 不存在 —— 这正是需要你早上补的那一步。
 
-### 测试分布（162 个）
+### 测试分布（170 个）
 
 | 文件 | 数量 | 覆盖 |
 | :--- | :--- | :--- |
@@ -56,6 +56,7 @@ uv build                                       # wheel + sdist
 | `tests/test_tools_security.py` | 86 | 路径沙箱、命令判定、审批策略、四个工具、diff、截断 |
 | `tests/test_thread_pool.py` | 16 | 池子容量、租借/归还、失败删除重试、关闭清理 |
 | `tests/test_acp_e2e.py` | 24 | 真起进程走 stdio：握手、工具循环、权限、取消、关闭、斜杠命令 |
+| `tests/test_cli.py` | 8 | `print-codeg-config` 的形状、`--selftest` 的 JSON、stdout/stderr 分离 |
 
 ### CI / Release
 
@@ -123,7 +124,7 @@ turn_end    → stopReason=end_turn, durationMs=26073
 | `mock_tool_loop` 自检崩 | `SendResult` 不可迭代 | 取 `.text` |
 | Codeg 表单 422 | `binary` distribution 少 `archive` 字段 | 改用 `uvx` + 本地路径 + `cmd` |
 | Codeg preflight 失败 | `uvx` 按名字找不到未上 PyPI 的包 | `package` 给本地绝对路径，`cmd` 指定可执行名 |
-| `print-codeg-config` 平台串味 | Windows 路径被塞进全部 4 个平台键 | 加 `current_platform_key()`，只输出当前平台 |
+| `print-codeg-config` 输出错形状 | 生成 `binary` + 本地 `command`，被 Codeg 接口 422 拒；改成裸包名后又因未上 PyPI preflight 失败 | 改成 `uvx` + 本地路径 + `cmd`，并加 `tests/test_cli.py` 钉死这个形状 |
 
 另外两条是我自己搭 E2E 时的方法论教训，写下来省你下次的时间：Codeg 的 Web UI 里 Radix tab 和
 agent 列表行**不吃合成事件**，必须调 `__reactProps$…` 上的 handler；composer 是 TipTap 的
@@ -219,6 +220,6 @@ release workflow 原来的 `files: dist/*` 把它当成产物一起传了，于�
 
 - 代码按模块拆成 10 个 commit，Conventional Commits，无密钥。
 - ACP v1 全方法集齐活，双模式 + 三档审批 + 4 个沙箱工具 + 热池 + 斜杠命令，都有测试。
-- **162** 个单测 + **37** 条 E2E 断言 + **11** 项自检，全绿。
+- **170** 个单测 + **37** 条 E2E 断言 + **11** 项自检，全绿。
 - Codeg 里跑通了「建文件 → 弹权限 → 跑命令 → 汇报」完整闭环，报文和截图都在仓库里。
 - 缺的只有真账号那一哆嗦 —— 命令已经给你写好了，五分钟的事。

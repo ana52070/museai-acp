@@ -109,7 +109,7 @@ museai-acp --selftest     # 离线校验：帧格式、解析器、沙箱、策�
 museai-acp --mock
 ```
 
-Mock 上游能在完全离线下驱动整套协议 —— 流式文本、工具卡片、权限弹窗 —— 特别适合在登录前先把客户端配好。
+Mock 上游能在完全离线下驱动整套协议 —— 流式文本、工具卡片、权限弹窗 —— 特别适合在登录前先把客户端配好。在 Codeg 真实客户端里跑过的端到端记录见 [`E2E_TEST_REPORT.md`](E2E_TEST_REPORT.md)，而 `scripts/e2e_codeg_browser.py` 把这套流程变成可执行的断言。
 
 ---
 
@@ -122,24 +122,31 @@ museai-acp print-codeg-config           # 真实 muse.ai
 museai-acp print-codeg-config --mock    # 无账号版本
 ```
 
-把输出粘贴到 **Codeg → Settings → Agents → Add custom agent → JSON**：
+把输出粘贴到 **Codeg → Settings → Agents → Add custom agent → JSON**。输出长这样：
 
 ```json
 {
   "id": "museai-acp",
   "name": "museai-acp (muse.ai)",
-  "description": "ACP adapter for Meta muse.ai personal agents.",
+  "description": "ACP adapter for Meta muse.ai personal agents. …",
   "version": "0.1.0",
   "distribution": {
-    "binary": {
-      "windows-x86_64": { "command": "C:\\Users\\you\\.local\\bin\\museai-acp.exe", "args": [] },
-      "linux-x86_64":   { "command": "/home/you/.local/bin/museai-acp", "args": [] },
-      "darwin-aarch64": { "command": "/Users/you/.local/bin/museai-acp", "args": [] },
-      "darwin-x86_64":  { "command": "/Users/you/.local/bin/museai-acp", "args": [] }
+    "uvx": {
+      "package": "/path/to/your/museai-acp",
+      "cmd": "museai-acp",
+      "args": [],
+      "env": {}
     }
   }
 }
 ```
+
+这个形状有两个地方是刻意的，都是 E2E 真机跑出来的教训：
+
+- **用 `uvx` 不用 `binary`。** Codeg 的 `binary` distribution 必须有 `archive` 链接，
+  只给本地 `command` 会被接口以 HTTP 422 拒掉（`missing field 'archive'`）。
+- **给路径不给包名。** 包还没上 PyPI，`uvx` 用裸名字会在 preflight 阶段报
+  *"museai-acp was not found in the package registry"*。`cmd` 则指明 uvx 解析出环境后要跑哪个可执行文件。
 
 然后打开一个文件夹、用该 Agent 新建会话，界面上应出现 **Mode** 与 **Approval** 下拉框。
 
@@ -236,7 +243,11 @@ uv sync --all-extras
 uv run ruff check .
 uv run pytest -v
 uv run museai-acp --selftest
+uv run python scripts/e2e_codeg_browser.py   # 离线 E2E 回放，不需要账号
 ```
+
+当前状态：`ruff` 干净，**162** 个测试通过，`--selftest` 为 `ok: true`（10 通过 / 1 跳过，
+跳过的是需要凭据的真机登录检查），E2E 回放 **37/37**。详见 [`E2E_TEST_REPORT.md`](E2E_TEST_REPORT.md)。
 
 目录结构：
 
@@ -253,6 +264,8 @@ src/museai_acp/
   mock_gateway.py  离线上游（测试与 UI 联调）
   config.py        环境变量配置
   selftest.py      --selftest 检查
+scripts/
+  e2e_codeg_browser.py  E2E 报告的可执行版本
 ```
 
 ## 许可证

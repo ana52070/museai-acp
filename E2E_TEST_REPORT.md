@@ -71,8 +71,10 @@ most likely to make:
 | `{"binary":{"windows-x86_64":{"path":"…","args":["--mock"]}}}` | HTTP 422 — `missing field 'archive' at line 1 column 253` | Codeg's `binary` distribution shape requires an `archive` URL; a local `path` alone is not a valid distribution. |
 | `{"uvx":{"package":"museai-acp","args":["--mock"]}}` | preflight FAILED — `× No solution found when resolving tool dependencies: Because museai-acp was not found in the package registry` | The package is not on PyPI at registration time; `uvx` therefore needs a local path, not a registry name. |
 
-This is why the README tells you to run `museai-acp print-codeg-config` and paste its output: the
-generated snippet uses the resolved on-disk path and `cmd`, which is the shape that preflights clean.
+Both failures were bugs in the adapter's own `print-codeg-config` output, not just user error — it had
+been emitting the first shape. It now emits the `uvx` + path + `cmd` form, and
+`tests/test_cli.py` pins that (a test asserts `binary` is never emitted and that the package field is a
+path rather than the bare name). That test file is the reason these two mistakes cannot come back.
 
 ## 2. Streaming, tool cards, permission prompts, tool loop
 
