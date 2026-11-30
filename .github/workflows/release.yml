@@ -57,10 +57,15 @@ jobs:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           name: museai-acp ${{ github.event.inputs.tag || github.ref_name }}
           body_path: RELEASE_NOTES_v0.1.0.md
-          files: dist/*
+          # Explicit globs: `dist/*` would also match the `*` placeholder
+          # .gitignore that hatchling drops in dist/, which then ships as a
+          # bogus `default.gitignore` release asset.
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
           draft: false
           prerelease: false
-          fail_on_unmatched_files: false
+          fail_on_unmatched_files: true
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

@@ -1,5 +1,10 @@
 # museai-acp
 
+[![CI](https://github.com/ana52070/museai-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/ana52070/museai-acp/actions/workflows/ci.yml)
+[![Release](https://github.com/ana52070/museai-acp/actions/workflows/release.yml/badge.svg)](https://github.com/ana52070/museai-acp/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
+
 **把你的 `muse.ai` 个人 Agent 接进 [Codeg](https://github.com/spacering-net/codeg) 和 [Zed](https://zed.dev/acp) 的 ACP（Agent Client Protocol）适配器 —— 单进程、零公网隧道、零无头浏览器。**
 
 `museai-acp` 复用 [nikships/muse-cli](https://github.com/nikships/muse-cli) 的 Noise-XX WebSocket 传输层，借鉴 [www222fff/muse2api](https://github.com/www222fff/muse2api) 的热会话池思路，通过 stdio 讲 ACP v1。你得到接近即时的响应（预热线程约 5 秒，而不是冷启动的 20–40 秒），花的是**你自己账号**的**你自己额度**。

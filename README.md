@@ -1,5 +1,10 @@
 # museai-acp
 
+[![CI](https://github.com/ana52070/museai-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/ana52070/museai-acp/actions/workflows/ci.yml)
+[![Release](https://github.com/ana52070/museai-acp/actions/workflows/release.yml/badge.svg)](https://github.com/ana52070/museai-acp/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
+
 **An ACP (Agent Client Protocol) adapter that puts your own [muse.ai](https://muse.ai) personal agent inside [Codeg](https://github.com/spacering-net/codeg) and [Zed](https://zed.dev/acp) — no public tunnel, no headless browser, one process.**
 
 `museai-acp` reuses [nikships/muse-cli](https://github.com/nikships/muse-cli)'s Noise-XX WebSocket transport, borrows the warm-thread idea from [www222fff/muse2api](https://github.com/www222fff/muse2api), and speaks ACP v1 over stdio. You get near-instant turns (a pre-warmed thread answers in ~5s instead of 20–40s) while spending *your own* muse.ai quota from *your own* account.
