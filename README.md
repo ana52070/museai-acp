@@ -88,27 +88,68 @@ Requires **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/).
 uv tool install museai-acp
 ```
 
-You also need [`muse-cli`](https://github.com/nikships/muse-cli) for the real upstream (it is a dependency, but the executable must be on `PATH` for `museai-acp login` to delegate to it):
-
-```bash
-uv tool install muse-cli
-```
+[`muse-cli`](https://github.com/nikships/muse-cli) comes in automatically as a library dependency — it
+provides the Noise-XX transport. You do **not** need its command-line tool, and the `muse-cli`
+executable is not used by anything here.
 
 ### Log in
 
 ```bash
-museai-acp login          # wraps `muse-cli auth export`, then `muse-cli status`
+museai-acp login           # paste a session cookie; verified before it is saved
+museai-acp whoami          # check the stored login against muse.ai
+museai-acp logout          # delete it
 ```
 
-This reuses the cookie at `~/.config/muse-cli/cookies.txt` (or `%USERPROFILE%\.config\muse-cli\` on Windows) — there is no headless browser anywhere in this project.
+`login` asks for **one cookie** — `hatch_sess` — and proves it works before writing anything:
+
+1. It calls `POST https://muse.ai/api/auth/check`, exactly like the gateway does.
+2. Then `GET https://muse.ai/api/session` to resolve your personal VM.
+3. Only if both succeed does it write `~/.config/muse-cli/cookies.txt`
+   (`%USERPROFILE%\.config\muse-cli\` on Windows), mode `0600`, keeping one `.bak`.
+
+So a `login` that reports success means the login **actually works** — it is not just a file write.
+A failed attempt never touches an existing login, so you cannot lock yourself out by pasting a stale
+value.
+
+**Where to get the cookie.** Open <https://muse.ai> in a browser and log in, then:
+
+| Browser | Where |
+| :--- | :--- |
+| Chrome / Edge / Brave | F12 → Application → Cookies → `https://muse.ai` |
+| Firefox | F12 → Storage → Cookies → `https://muse.ai` |
+| Safari | Develop → Show Web Inspector → Storage → Cookies |
+
+Copy the `hatch_sess` **value**, or select the whole cookie list and copy it as one
+`a=b; c=d` string. Either works, and so does a Netscape jar or a `{"cookies": {...}}` JSON export —
+`login` accepts all four and strips the `Cookie:` prefix, quotes, and stray BOM/zero-width
+characters that copy-paste tends to pick up.
+
+Non-interactive use works too, for a script or a fresh machine:
+
+```bash
+pbpaste | museai-acp login          # macOS
+Get-Clipboard | museai-acp login    # Windows PowerShell
+museai-acp login < cookies.txt      # from a file
+```
+
+Input echo is off, and the cookie is never logged, printed, or put in an error message.
+
+> **Why not `muse-cli auth export`?** That command reads cookies *out of a browser profile*, which on
+> Windows and Linux requires Chrome remote debugging plus the Node package `agent-browser`, and on any
+> platform requires you to already be logged in inside a local browser. For an adapter spawned by a
+> chat client that is the wrong shape. Pasting one cookie needs no browser automation and is verified
+> against the same endpoints, so it is both simpler and stronger.
 
 ### Verify
 
 ```bash
-museai-acp --selftest     # offline checks: framing, parser, sandbox, policy, mock loop
+museai-acp --selftest     # offline checks, plus a real login check if one is stored
 ```
 
-`--selftest` prints JSON and exits non-zero on failure. It needs no account.
+`--selftest` prints JSON and exits non-zero on failure. The 10 local checks need no account; the
+`muse_login` check reports **skip** when no login is stored, **fail** if a stored login no longer
+verifies, and **pass** with your VM id when it does. So an expired cookie shows up as a red check
+rather than a silent surprise mid-session.
 
 ### Try it without an account
 

@@ -377,11 +377,26 @@ def _check_muse_cli(report: Report, config: Config) -> None:
 
     state = config.credential_state()
     if state == "present":
-        report.add(
-            "muse_login",
-            None,
-            f"credentials found at {config.cookies_file}; run a live prompt to verify",
-        )
+        # Credentials exist, so actually prove them: the same two HTTP calls
+        # `login` and `whoami` make. A self-test that only stats a file would
+        # report "pass" for an expired cookie, which is worse than no check.
+        from . import auth
+
+        jar = auth.read_existing(config.cookies_file)
+        if jar is None:
+            report.add(
+                "muse_login",
+                False,
+                f"credentials at {config.cookies_file} could not be parsed. "
+                "Run `museai-acp login --force`.",
+            )
+            return
+        try:
+            identity = auth.verify(jar, timeout=15.0)
+        except auth.LoginError as exc:
+            report.add("muse_login", False, f"stored login did not verify: {exc}")
+        else:
+            report.add("muse_login", True, f"logged in — {identity.describe()}")
     else:
         report.add(
             "muse_login",

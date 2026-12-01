@@ -1,4 +1,4 @@
-# 早晨报告 — `museai-acp` v0.1.1
+# 早晨报告 — `museai-acp` v0.1.2
 
 > 一夜无人值守跑完。所有能自动验证的部分**已真跑通**；唯一跳过的是需要 muse.ai 账号的真机测试 ——
 > 这台机器上没有任何凭据，按你的交代「拿不到账号测试就先别测试」，没有伪造这部分结果。
@@ -13,7 +13,7 @@
 | 自动化验证（lint / 单测 / 自检 / E2E 回放） | **全绿** |
 | Codeg 真实客户端端到端（离线 `--mock`） | **4 个场景全过**，11 张截图 + 原始报文留证 |
 | 真实 muse.ai 账号联调 | **跳过**（无凭据），需要你早上跑一次 |
-| GitHub 发布 | **已推送** `ana52070/museai-acp`，CI 9 格全绿，**`v0.1.1`** 已带产物出门（0.1.0 有个配置生成的坑，见第九节） |
+| GitHub 发布 | **已推送** `ana52070/museai-acp`，CI 9 格全绿，**`v0.1.2`** 已带产物出门（0.1.0/0.1.1 各有坑，见第九节） |
 
 一句话：**产品是能用的，缺的只是「用真账号打一次」这一步验证。**
 
@@ -39,7 +39,7 @@
 ```bash
 uv sync --all-extras
 uv run ruff check .                            # All checks passed!
-uv run pytest -q                               # 170 passed in 54.97s
+uv run pytest -q                               # 219 passed in 58.27s
 uv run museai-acp --selftest                   # ok: true  (10 pass / 0 fail / 1 skip)
 uv run python scripts/e2e_codeg_browser.py     # 37 passed, 0 failed, 0 skipped
 uv build                                       # wheel + sdist
@@ -47,8 +47,10 @@ uv build                                       # wheel + sdist
 
 `--selftest` 的 JSON 原文在 `docs/e2e-evidence/selftest.json`。11 项检查里唯一 skip 的是
 `muse_login`，因为 `~/.config/muse-cli/cookies.txt` 不存在 —— 这正是需要你早上补的那一步。
+注意它现在是**真校验**：一旦你登录了，这一项会真的去调 muse.ai；cookie 过期会变成 `fail`（`ok: false`），
+而不是默默 pass。
 
-### 测试分布（170 个）
+### 测试分布（219 个）
 
 | 文件 | 数量 | 覆盖 |
 | :--- | :--- | :--- |
@@ -56,6 +58,7 @@ uv build                                       # wheel + sdist
 | `tests/test_tools_security.py` | 86 | 路径沙箱、命令判定、审批策略、四个工具、diff、截断 |
 | `tests/test_thread_pool.py` | 16 | 池子容量、租借/归还、失败删除重试、关闭清理 |
 | `tests/test_acp_e2e.py` | 24 | 真起进程走 stdio：握手、工具循环、权限、取消、关闭、斜杠命令 |
+| `tests/test_auth.py` | 49 | 登录：四种 cookie 格式解析、在线校验各错误分支、0600 落盘、CLI 三条命令 |
 | `tests/test_cli.py` | 8 | `print-codeg-config` 的形状、`--selftest` 的 JSON、stdout/stderr 分离 |
 
 ### CI / Release
@@ -153,13 +156,45 @@ ProseMirror，文本只能走 `el.editor.chain()…insertContent()`，而且 DOM
 
 ### 1. 用真账号跑一次（唯一被跳过的验证）
 
+**登录现在是一条命令的事，不再需要 Chrome 远程调试、不需要 agent-browser、不需要 Node.js。**
+
 ```powershell
 cd D:\vscode_project\museai-acp
-uv run museai-acp login          # 按提示粘 muse.ai cookie，落在 ~/.config/muse-cli/cookies.txt
-uv run museai-acp --selftest     # 期望 11/11，muse_login 不再 skip
+uv run museai-acp login          # 粘贴一个 cookie，校验通过才保存
+uv run museai-acp whoami         # 再确认一次：会真的问 muse.ai
+uv run museai-acp --selftest     # 期望 11/11，muse_login 从 skip 变 pass
 ```
 
-然后把 Codeg 里那个 `museai-acp (mock)` 的 `--mock` 去掉（或直接粘
+`login` 只问你要**一个 cookie**：`hatch_sess`。怎么拿：
+
+1. 浏览器打开 <https://muse.ai> 并登录。
+2. 按 F12 打开开发者工具：
+   - **Chrome / Edge / Brave**：Application → Cookies → `https://muse.ai`
+   - **Firefox**：Storage → Cookies → `https://muse.ai`
+   - **Safari**：Develop → Show Web Inspector → Storage → Cookies
+3. 找到 `hatch_sess`，复制它的**值**。或者把整张 cookie 列表选中复制成一条 `a=b; c=d` 字符串，也行。
+
+粘贴进去（输入是隐藏的），它会：
+
+1. 调 `POST https://muse.ai/api/auth/check` —— 和网关自己做的事完全一样；
+2. 再调 `GET https://muse.ai/api/session` 拿到你的个人 VM；
+3. 两步都成功，才写入 `%USERPROFILE%\.config\muse-cli\cookies.txt`，权限 0600，并保留一份 `.bak`。
+
+**所以 `login` 报成功就意味着登录真的能用**，不是「文件写进去了」而已。校验失败不会覆盖已有的登录，
+粘错了也不会把自己锁在外面。想换账号就加 `--force`。
+
+如果 401，说明 cookie 过期或没复制全，重新登录一次再粘。如果提示网络问题，检查代理/VPN ——
+我在自己这台机器上实测过：假 cookie 能收到 muse.ai 真实返回的 401，说明链路是通的。
+
+非交互也能用：
+
+```powershell
+Get-Clipboard | uv run museai-acp login    # 直接从剪贴板
+```
+
+然后测真实对话：
+
+把 Codeg 里那个 `museai-acp (mock)` 的 `--mock` 去掉（或直接粘
 `uv run museai-acp print-codeg-config` 的输出），开一个**空目录**当工作区，发一句
 「列一下当前目录，然后建个 hi.py 打印 hello，跑一下」。预期：权限弹两次、工具卡片三张、约 20–40s
 出第一个 token（第一次冷启动）。再说一句话，第二个 turn 应该明显更快 —— 那就是热池生效了。
@@ -167,10 +202,10 @@ uv run museai-acp --selftest     # 期望 11/11，muse_login 不再 skip
 ### 2. 看一眼发布有没有正常出门
 
 ```powershell
-gh release view v0.1.1 --repo ana52070/museai-acp
+gh release view v0.1.2 --repo ana52070/museai-acp
 ```
 
-我已经核过了：assets 只有 `museai_acp-0.1.1-py3-none-any.whl` 和 `museai_acp-0.1.1.tar.gz` 两个，
+我已经核过了：assets 只有 `museai_acp-0.1.2-py3-none-any.whl` 和 `museai_acp-0.1.2.tar.gz` 两个，
 没有上次那个多余的 `default.gitignore`。CI 徽章是绿的就说明 9 格矩阵全过。
 
 ### 3. （可选）把这个项目挂到 PyPI
@@ -190,8 +225,9 @@ uv publish            # 需要 PyPI token
 
 按重要性排：
 
-1. **真实上游的一切**。传输层只对着 mock 跑过，`muse-cli` 的 Noise 网关在没有 cookie 时无法验证。
-   上线前必须真跑一次。
+1. **真实上游的对话链路**。传输层只对着 mock 跑过。登录这一环已经实测到「muse.ai 真实返回 401」，
+   说明 HTTP 链路通；但「真 cookie → 拿到 access_token 和 vm_id」以及之后的 Noise WebSocket 对话，
+   没有账号无法验证。上线前必须真跑一次。
 2. **热池的实际加速比**。池子逻辑有单测、`/status` 能看到计数器，但「~5s vs 20–40s」这个数字是
    从两份上游实现的设计里推来的，不是我测出来的。
 3. **`cloud_muse` 模式的云端能力**（浏览、Muse Mail、Goals）。同样需要真账号。
@@ -204,31 +240,43 @@ uv publish            # 需要 PyPI token
 ## 九、发布信息
 
 - 仓库：<https://github.com/ana52070/museai-acp>（public，MIT）
-- **用 v0.1.1**：<https://github.com/ana52070/museai-acp/releases/tag/v0.1.1>
-- CI：<https://github.com/ana52070/museai-acp/actions/runs/46490349092>（9 格矩阵 + build job，全绿）
+- **用 v0.1.2**：<https://github.com/ana52070/museai-acp/releases/tag/v0.1.2>
 - 构建产物（已挂在 Release 上）：
-  - `museai_acp-0.1.1-py3-none-any.whl`
-  - `museai_acp-0.1.1.tar.gz`
+  - `museai_acp-0.1.2-py3-none-any.whl`
+  - `museai_acp-0.1.2.tar.gz`
 
-### 为什么有 v0.1.1
+### 三个版本各自修了什么
 
-打完 v0.1.0 之后我做最后一遍自查，发现两个**都属于发布环节**的问题，不想把坏包留成唯一可下的东西，
-所以补了一版：
-
-| 问题 | 现象 | 修法 |
+| 版本 | 改动 | 起因 |
 | :--- | :--- | :--- |
-| `print-codeg-config` 输出 Codeg 不接受的形状 | 生成 `{"binary": {"<platform>": {"command": ...}}}`，Codeg 接口回 HTTP 422 `missing field 'archive'`。改给裸包名又因为没上 PyPI 在 preflight 报 "not found in the package registry" | 改成 `{"uvx": {"package": "<本地路径>", "cmd": "museai-acp"}}`，也就是我在 E2E 里真正注册成功的那种形状；并加 `tests/test_cli.py` 把这两个坑都钉死 |
-| Release 里混进垃圾附件 | hatchling 会往 `dist/` 放一个内容为 `*` 的占位 `.gitignore`，`files: dist/*` 把它一起传了，v0.1.0 上多了个 `default.gitignore` | glob 收窄成 `dist/*.whl` + `dist/*.tar.gz`，并打开 `fail_on_unmatched_files`（以后改名会报错而不是静默传空），删附件重跑验证通过 |
+| v0.1.0 | 首个公开版本 | —— |
+| v0.1.1 | 修 `print-codeg-config` 的输出形状；修 Release 混进垃圾附件 | 自查发现：生成的 `binary` 形状被 Codeg 接口 422 拒；`dist/*` 把 hatchling 的占位 `.gitignore` 一起传了 |
+| **v0.1.2** | **重写登录功能**（`login` / `whoami` / `logout`）；`--selftest` 的 `muse_login` 改为真校验；修 E2E 脚本把空 transcript 当失败 | 你问「如何登录」，我一查发现原来的 `login` 只是转调 `muse-cli auth export`，在本机直接报 "muse-cli is not on PATH"，而且那条路在 Windows 上本来就得靠 Chrome 远程调试 + agent-browser |
 
-**v0.1.1 与 v0.1.0 的 ACP 服务、传输、热池、解析器、工具、安全层代码完全一致**，只动了 CLI 的配置
-生成和发布流程。测试数从 162 涨到 170（新增的 8 个就是钉这两个坑的）。
+**v0.1.2 与之前版本的 ACP 服务、传输、热池、解析器、工具、安全层代码完全一致**，三次改动全部只落在
+CLI 和发布流程上。测试数：162 → 170（钉配置和发布的坑）→ **219**（49 个登录相关）。
+
+### 登录这块具体是怎么重写的
+
+原来那版的三个问题：
+
+1. 需要 `muse-cli` **可执行文件**在 `PATH` 上 —— 大家装的是库依赖，于是直接撞 "muse-cli is not on PATH"。
+2. 那个命令是去**浏览器配置目录里读** cookie：Windows/Linux 需要 Chrome 远程调试端口 + Node 包
+   `agent-browser`，而且要求你已经在本地浏览器里登录过。对聊天客户端拉起来的适配器来说，这个形状是错的。
+3. 它**从不检查**导出的 cookie 到底能不能用 —— 导出成功就报成功。
+
+现在：只问你要一个 `hatch_sess`，用网关自己的两个接口验证，通不过就不写文件；用 `getpass` 隐藏输入；
+cookie 值不进日志、不进报错。粘贴的兼容性做得很宽（`Cookie:` 前缀、引号、Netscape jar、JSON、
+BOM / 零宽字符都认）—— **BOM 那条是真 bug**：PowerShell 管道会加 BOM，导致 `hatch_sess` 变成
+`\ufeffhatch_sess`，明明复制对了却报「缺 hatch_sess」。这个坑我在测的时候真撞上了，已修并加了回归测试。
 
 ---
 
 ## 十、一分钟速览
 
-- 代码按模块拆成 10 个 commit，Conventional Commits，无密钥。
+- 代码按模块拆成 commit，Conventional Commits，无密钥。
 - ACP v1 全方法集齐活，双模式 + 三档审批 + 4 个沙箱工具 + 热池 + 斜杠命令，都有测试。
-- **170** 个单测 + **37** 条 E2E 断言 + **11** 项自检，全绿。
+- **登录一条命令**：`museai-acp login` 粘一个 cookie，在线校验通过才保存；`whoami` 复查，`logout` 删除。
+- **219** 个单测 + **37** 条 E2E 断言 + **11** 项自检，全绿。
 - Codeg 里跑通了「建文件 → 弹权限 → 跑命令 → 汇报」完整闭环，报文和截图都在仓库里。
 - 缺的只有真账号那一哆嗦 —— 命令已经给你写好了，五分钟的事。

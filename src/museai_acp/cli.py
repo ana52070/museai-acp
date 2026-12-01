@@ -19,7 +19,6 @@ import asyncio
 import json
 import logging
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 
@@ -103,54 +102,122 @@ def cmd_serve(config: Config) -> int:
 # --------------------------------------------------------------------------- #
 
 
-def cmd_login(config: Config) -> int:
-    """Delegate to `muse-cli auth export`, then verify with `muse-cli status`."""
-    print(f"{PROG} login: reusing muse-cli's login state", file=sys.stderr)
+def cmd_login(config: Config, *, force: bool = False) -> int:
+    """Prompt for a muse.ai session cookie, verify it, and store it 0600.
 
-    muse_cli = shutil.which("muse-cli")
-    if muse_cli is None:
+    Deliberately does not shell out to `muse-cli auth export`: that command reads
+    cookies out of a local browser, which on Windows needs Chrome remote
+    debugging and the Node `agent-browser` package. Pasting the cookie works
+    everywhere, needs no browser automation, and is verified against the same
+    two endpoints the gateway uses — so success here means the login really works.
+    """
+    from . import auth
+
+    path = config.cookies_file
+
+    print(f"{PROG} login — connect your muse.ai account", file=sys.stderr)
+    print(f"Credentials will be written to: {path}\n", file=sys.stderr)
+
+    existing = auth.read_existing(path)
+    if existing is not None and not force:
         print(
-            "error: `muse-cli` is not on PATH.\n"
-            "Install it first:  uv tool install muse-cli\n"
-            "                  (or)  pip install muse-cli",
+            f"A login is already stored ({len(existing.pairs)} cookies: "
+            f"{', '.join(existing.names)}).",
             file=sys.stderr,
         )
+        print(
+            "Re-run with --force to replace it, or `museai-acp whoami` to check it.",
+            file=sys.stderr,
+        )
+        return 0
+
+    raw = auth.read_piped_stdin()
+    if raw is None:
+        print(auth.paste_instructions(), file=sys.stderr)
+        raw = auth.prompt_for_cookies()
+        if raw is None:
+            print("\nlogin cancelled.", file=sys.stderr)
+            return 130
+        print(file=sys.stderr)
+
+    try:
+        jar = auth.parse_cookies(raw)
+    except auth.LoginError as exc:
+        _print_login_error(exc)
         return 1
 
-    print("\n--- muse-cli auth export ---", file=sys.stderr)
-    export_ok = _run_interactive([muse_cli, "auth", "export"])
-    if export_ok != 0:
-        print(
-            f"\nerror: `muse-cli auth export` exited with {export_ok}.",
-            file=sys.stderr,
-        )
-        return export_ok
+    print(f"Parsed {len(jar.pairs)} cookie(s): {', '.join(jar.names)}", file=sys.stderr)
+    print("Verifying with muse.ai…", file=sys.stderr)
 
-    print("\n--- muse-cli status ---", file=sys.stderr)
-    status_ok = _run_interactive([muse_cli, "status"])
-    if status_ok != 0:
-        print(
-            f"\nwarning: `muse-cli status` exited with {status_ok}. "
-            "The cookie may not be usable yet.",
-            file=sys.stderr,
-        )
-        return status_ok
+    try:
+        identity = auth.verify(jar)
+    except auth.LoginError as exc:
+        _print_login_error(exc)
+        return 1
 
-    print(
-        f"\nLogin state looks good. Credentials: {config.cookies_file}\n"
-        f"Verify the adapter itself with:  {PROG} --selftest",
-        file=sys.stderr,
-    )
+    try:
+        saved = auth.save(jar, path)
+    except auth.LoginError as exc:
+        _print_login_error(exc)
+        return 1
+
+    print(f"\n✓ Logged in — {identity.describe()}", file=sys.stderr)
+    print(f"  Saved {len(jar.pairs)} cookies to {saved} (mode 0600)", file=sys.stderr)
+    print(f"  Check any time:  {PROG} whoami", file=sys.stderr)
+    print("  Then in your client, start a session as usual.", file=sys.stderr)
     return 0
 
 
-def _run_interactive(argv: list[str]) -> int:
-    """Run a child command attached to the terminal, passing its exit code."""
-    try:
-        return subprocess.call(argv)
-    except OSError as exc:
-        print(f"error: could not run {argv[0]}: {exc}", file=sys.stderr)
+def cmd_whoami(config: Config) -> int:
+    """Report the stored login by actually calling muse.ai, not just stat-ing a file."""
+    from . import auth
+
+    path = config.cookies_file
+    jar = auth.read_existing(path)
+    if jar is None:
+        print(f"No login stored at {path}.", file=sys.stderr)
+        print(f"Run `{PROG} login` to connect an account.", file=sys.stderr)
         return 1
+
+    print(f"Stored login: {path} ({len(jar.pairs)} cookies: {', '.join(jar.names)})",
+          file=sys.stderr)
+    print("Verifying with muse.ai…", file=sys.stderr)
+    try:
+        identity = auth.verify(jar)
+    except auth.LoginError as exc:
+        _print_login_error(exc)
+        print(f"\nThe stored cookie did not verify. Run `{PROG} login --force`.",
+              file=sys.stderr)
+        return 1
+
+    print(f"\n✓ {identity.describe()}", file=sys.stderr)
+    return 0
+
+
+def cmd_logout(config: Config) -> int:
+    """Delete the stored cookie file and its backup."""
+    from . import auth
+
+    path = config.cookies_file
+    try:
+        existed = auth.clear(path)
+    except auth.LoginError as exc:
+        _print_login_error(exc)
+        return 1
+
+    if existed:
+        print(f"✓ Removed the stored login at {path}", file=sys.stderr)
+    else:
+        print(f"No login to remove at {path}.", file=sys.stderr)
+    return 0
+
+
+def _print_login_error(exc: Exception) -> None:
+    print(f"\nerror: {exc}", file=sys.stderr)
+    hint = getattr(exc, "hint", "")
+    if hint:
+        for line in hint.splitlines():
+            print(f"  {line}", file=sys.stderr)
 
 
 # --------------------------------------------------------------------------- #
@@ -271,19 +338,24 @@ def build_parser() -> argparse.ArgumentParser:
             "Examples:\n"
             "  museai-acp                 serve ACP over stdio (real muse.ai)\n"
             "  museai-acp --mock          serve ACP over stdio (offline mock)\n"
+            "  museai-acp login           paste a muse.ai cookie and verify it\n"
+            "  museai-acp whoami          check the stored login against muse.ai\n"
+            "  museai-acp logout          delete the stored login\n"
             "  museai-acp --selftest      run offline self-checks\n"
-            "  museai-acp login           reuse muse-cli's login state\n"
             "  museai-acp print-codeg-config   print a Codeg custom agent JSON\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("command", nargs="?",
-                        choices=["serve", "login", "print-codeg-config", "selftest"],
+                        choices=["serve", "login", "logout", "whoami",
+                                 "print-codeg-config", "selftest"],
                         help="optional subcommand (default: serve)")
     parser.add_argument("--mock", action="store_true",
                         help="use the offline mock upstream (no muse.ai account needed)")
     parser.add_argument("--selftest", action="store_true",
                         help="run offline self-checks and print a JSON report")
+    parser.add_argument("--force", action="store_true",
+                        help="login: replace an already stored login")
     parser.add_argument("--log-level", default=None,
                         help="DEBUG, INFO, WARNING, ERROR (default: INFO)")
     parser.add_argument("--version", action="version", version=f"{PROG} {__version__}")
@@ -304,7 +376,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.selftest or args.command == "selftest":
         return cmd_selftest(config)
     if args.command == "login":
-        return cmd_login(config)
+        return cmd_login(config, force=args.force)
+    if args.command == "whoami":
+        return cmd_whoami(config)
+    if args.command == "logout":
+        return cmd_logout(config)
     if args.command == "print-codeg-config":
         return cmd_print_codeg_config(args)
     return cmd_serve(config)

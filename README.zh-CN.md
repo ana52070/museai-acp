@@ -84,24 +84,68 @@ muse.ai 新开 thread 的首个响应要 20–40 秒，已预热的只要约 5 �
 
 ```bash
 uv tool install museai-acp
-uv tool install muse-cli      # 真实上游需要；`museai-acp login` 会调用它
 ```
+
+[`muse-cli`](https://github.com/nikships/muse-cli) 会作为库依赖自动装上 —— 它提供 Noise-XX 传输层。
+你**不需要**它的命令行工具，本项目任何地方都不调用 `muse-cli` 可执行文件。
 
 ### 登录
 
 ```bash
-museai-acp login          # 封装 `muse-cli auth export`，再用 `muse-cli status` 校验
+museai-acp login           # 粘贴一个 cookie，校验通过才会保存
+museai-acp whoami          # 用 muse.ai 校验已保存的登录
+museai-acp logout          # 删除登录
 ```
 
-复用 `~/.config/muse-cli/cookies.txt`（Windows 为 `%USERPROFILE%\.config\muse-cli\`）—— 整个项目没有任何无头浏览器。
+`login` 只问你要**一个 cookie** —— `hatch_sess` —— 并且在写任何文件之前**先证明它能用**：
+
+1. 调 `POST https://muse.ai/api/auth/check`，与网关自己做的事完全一样。
+2. 再调 `GET https://muse.ai/api/session` 拿到你的个人 VM。
+3. 两步都成功，才写入 `~/.config/muse-cli/cookies.txt`（Windows 为
+   `%USERPROFILE%\.config\muse-cli\`），权限 `0600`，并保留一份 `.bak`。
+
+所以 `login` 报成功就意味着这个登录**真的能用**，不是「文件写进去了」而已。校验失败绝不会覆盖
+已有的登录，你手滑粘了个过期值也不会把自己锁在外面。
+
+**cookie 从哪来。** 浏览器打开 <https://muse.ai> 并登录，然后：
+
+| 浏览器 | 位置 |
+| :--- | :--- |
+| Chrome / Edge / Brave | F12 → Application → Cookies → `https://muse.ai` |
+| Firefox | F12 → Storage → Cookies → `https://muse.ai` |
+| Safari | Develop → Show Web Inspector → Storage → Cookies |
+
+复制 `hatch_sess` 那一行的**值**，或者把整张 cookie 列表选中复制成一条 `a=b; c=d` 字符串。两种都行；
+Netscape 格式的 jar 文件、`{"cookies": {...}}` 的 JSON 导出也都认。`login` 会顺手剥掉 `Cookie:`
+前缀、包裹的引号，以及复制粘贴常带进来的 BOM / 零宽字符。
+
+非交互场景（脚本、新机器）也能用：
+
+```powershell
+Get-Clipboard | museai-acp login    # Windows PowerShell
+museai-acp login < cookies.txt      # 从文件
+```
+
+```bash
+pbpaste | museai-acp login          # macOS
+```
+
+输入回显是关闭的，cookie 不会被记录、打印，也不会出现在任何报错信息里。
+
+> **为什么不用 `muse-cli auth export`？** 那个命令是去**浏览器配置目录里读** cookie：Windows 和 Linux
+> 上需要 Chrome 远程调试端口加上 Node 包 `agent-browser`，任何平台都要求你已经在本地浏览器里登录过。
+> 对一个被聊天客户端拉起来的适配器来说，这不是对的形状。粘贴一个 cookie 不需要任何浏览器自动化，
+> 而且校验用的是同一批接口 —— 既更简单，也更可靠。
 
 ### 自检
 
 ```bash
-museai-acp --selftest     # 离线校验：帧格式、解析器、沙箱、策略、Mock 闭环
+museai-acp --selftest     # 离线校验；若已保存登录，会额外做一次真实校验
 ```
 
-输出 JSON，失败时退出码非零，**不需要账号**。
+输出 JSON，失败时退出码非零。10 项本地检查不需要账号；`muse_login` 那一项在没有登录时报 **skip**，
+已保存的登录失效时报 **fail**，正常时报 **pass** 并带上你的 VM id。所以过期 cookie 会变成一条红色检查项，
+而不是用到一半才发现。
 
 ### 无账号试用
 

@@ -444,6 +444,20 @@ def scenario_transcript(report: Report, path: Path) -> None:
         return
 
     lines = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+    # Codeg writes a header line the moment a connection opens, and creates a
+    # transcript per connection — so a transcript holding nothing but a header
+    # means "a session was opened and never prompted". That is not a failure, it
+    # is simply not evidence; asserting on it would make this script red for
+    # anyone who has ever opened the client without sending a message.
+    if not any(ln.get("k") == "prompt" for ln in lines):
+        report.add(
+            "transcript has a prompt",
+            SKIP,
+            f"{path.name} holds no prompt (session opened, never used)",
+        )
+        return
+
     updates = [ln["p"] for ln in lines if ln.get("k") == "update"]
     turns = [ln["p"] for ln in lines if ln.get("k") == "turn_end"]
     prompts = [ln["p"] for ln in lines if ln.get("k") == "prompt"]

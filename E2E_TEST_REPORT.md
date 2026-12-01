@@ -1,4 +1,4 @@
-# E2E Test Report — `museai-acp` v0.1.0
+# E2E Test Report — `museai-acp` v0.1.2
 
 Date: 2026-11-30 (UTC+8) · Host: Windows 11 · Python 3.12.13 · `uv` 0.7.12
 Client under test: **Codeg 0.50.1** (`E:\codeg\codeg.exe`, web UI `http://127.0.0.1:3080/workspace`)
@@ -166,7 +166,17 @@ They are not part of the `pytest` suite because they assert on OS-level process 
 rather than library behaviour, but they are committed and CI runs them:
 `scripts/e2e_codeg_browser.py` replays all four scenarios on every matrix cell. On the machine that
 recorded this run it reports `37 passed, 0 failed`; a CI runner has no Codeg transcript on disk, so
-scenario 4 reports `SKIP` there and the total is `28 passed, 0 failed, 1 skipped`.
+scenario 4 reports `SKIP` there and the total is `28 passed, 0 failed, 1 skipped`. Transcripts that
+contain only a header — a session opened but never prompted — are skipped rather than failed, since
+they carry no evidence either way.
+
+### Login flow (§5) as executed assertions
+
+`login` has its own end-to-end run that needs no account: a local HTTP server stands in for muse.ai's
+two endpoints and the **real** CLI drives it. `_scratch/login_e2e.py` (run by hand, binds a socket)
+covers paste → verify → save 0600 → `whoami` → refuse-to-clobber → reject-bad-cookie → `logout`, 19
+checks, all passing. The unit suite (`tests/test_auth.py`, 49 tests) covers the same logic plus every
+error branch with a stub HTTP client, so CI runs it on all nine matrix cells.
 
 ### 4a. Graceful EOF shutdown
 
@@ -227,10 +237,10 @@ the adapter never wrote a diagnostic to stderr that the client had to swallow.
 
 ---
 
-## 5. Skipped: live muse.ai
+## 5. Live muse.ai: partially verified, one step still needs an account
 
-**Skipped, deliberately.** This host has no muse.ai account: `~/.config/muse-cli/cookies.txt` does not
-exist, and `--selftest` reports exactly that and only that check as skipped.
+This host has no muse.ai account — `~/.config/muse-cli/cookies.txt` does not exist — so
+`--selftest` correctly reports `muse_login` as **skipped**:
 
 ```
 {
@@ -241,13 +251,27 @@ exist, and `--selftest` reports exactly that and only that check as skipped.
 }
 ```
 
-What is therefore **unverified** and needs one manual run by a human with an account:
+What *is* verified against the real service, without an account:
 
-1. `museai-acp login` against the real gateway, and `--selftest` going 11/11.
+- **The endpoint is reachable and answers.** `museai-acp login` with a well-formed but bogus
+  `hatch_sess` got a genuine `HTTP 401` back from `https://muse.ai/api/auth/check`, and the CLI turned
+  it into `muse.ai rejected the cookie (HTTP 401)` with a re-login hint — rather than a stack trace.
+  That exercises the real TLS connection, the real request shape (`curl_cffi` with Chrome
+  impersonation, the exact headers the gateway uses) and the real error mapping.
+- **A stored-but-dead cookie is caught in `--selftest`**, not mid-session: with a dummy cookie on disk
+  the check flips to `"status": "fail"` and `"ok": false`. So the check is not merely "a file exists".
+
+What still needs a human with an account:
+
+1. A successful `login` end-to-end — real cookie → `access_token` → `vm_id` → file saved → 11/11.
 2. A real `session/prompt` producing a genuine `message.assistant` reply with real first-token latency.
 3. The warm pool actually shortening a second turn (expected ~5 s vs 20–40 s cold) — the pool's own logic
    is unit-tested and its counters are visible in `/status`, but the upstream timing is not.
 4. `cloud_muse` mode reaching the real cloud agent's browsing / Muse Mail / Goals abilities.
+
+The login flow itself was exercised end-to-end against a local stand-in for muse.ai's two endpoints
+(§6), so the parse → verify → save → re-check → logout path is measured; only muse.ai's acceptance of a
+*real* session cookie is not.
 
 Everything else in this report is measured, not assumed.
 
@@ -256,10 +280,11 @@ Everything else in this report is measured, not assumed.
 ```bash
 uv sync --all-extras
 uv run ruff check .                                        # clean
-uv run pytest -q                                           # 170 passed
+uv run pytest -q                                           # 219 passed
 uv run museai-acp --selftest                               # ok: true (10 pass / 1 skip)
 uv run python scripts/e2e_codeg_browser.py                 # 37 passed / 0 failed
-uv run museai-acp --mock                                   # then point Codeg or Zed at it
+uv run python _scratch/login_e2e.py                        # 19 checks: login vs a local fake
+uv run museai-acp login                                    # then paste a real cookie
 ```
 
 `scripts/e2e_codeg_browser.py` is the executable form of this report. It spawns the adapter over stdio

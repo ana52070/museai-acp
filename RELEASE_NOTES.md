@@ -1,11 +1,11 @@
-# museai-acp v0.1.1
+# museai-acp v0.1.2
 
-**First public release, second cut.** An ACP (Agent Client Protocol) adapter that puts your own
-[muse.ai](https://muse.ai) personal agent inside Codeg and Zed — single process, no public
+**First public release, third cut.** An ACP (Agent Client Protocol) adapter that puts your own
+[muse.ai](https://muse.ai) personal agent inside Codeg and Zed 鈥?single process, no public
 tunnel, no headless browser.
 
-> **Use this release, not v0.1.0.** v0.1.0's `print-codeg-config` emitted a Codeg distribution the API
-> rejects, so its generated config would not register. See *Fixed since v0.1.0* below.
+> **Use this release.** v0.1.0's `print-codeg-config` emitted a Codeg distribution the API rejects, so its
+> generated config would not register. See *Fixed since v0.1.0* below.
 
 > Not to be confused with [`BrokkAi/muse-acp`](https://github.com/BrokkAi/muse-acp), which adapts
 > **Meta Muse Code** (a terminal coding tool). This project adapts **Meta `muse.ai`**, the personal
@@ -21,16 +21,16 @@ tunnel, no headless browser.
   `agent-client-protocol` SDK, so stderr is the only place logs go.
 - **Two modes.** `local_coding` (default) does all file and shell work on your machine through four
   sandboxed tools; `cloud_muse` is a pure pass-through to the native cloud agent.
-- **Three approval policies.** `ask` (default), `read_only`, `auto` — exposed to the client as a
+- **Three approval policies.** `ask` (default), `read_only`, `auto` 鈥?exposed to the client as a
   `configOptions` selector, switchable mid-session.
 - **Four sandboxed tools.** `list_files`, `read_file`, `edit_file`, `run_shell`, each rendered as a
   proper ACP tool card with unified diffs for edits.
-- **Warm thread pool.** A pre-warmed muse.ai thread answers in ~5 s instead of 20–40 s.
+- **Warm thread pool.** A pre-warmed muse.ai thread answers in ~5 s instead of 20鈥?0 s.
   `MUSEAI_WARM_POOL_SIZE` defaults to `1`, `0` disables it, hard cap `2`.
 - **Streaming `<muse_tool>` parser.** Tool tags are consumed incrementally and never leak into the
   text stream the client sees, even when a closing tag is split across chunks.
 - **Offline mock upstream.** `--mock` gives you a scripted four-step tool loop with a real file
-  created and a real command run — no account, no network, no quota. That is what the whole CI
+  created and a real command run 鈥?no account, no network, no quota. That is what the whole CI
   matrix and the recorded E2E run below use.
 - **Slash commands.** `/mode`, `/status`, `/clear-pool`, `/help`.
 
@@ -59,6 +59,19 @@ Offline:
 museai-acp --mock
 ```
 
+## Logging in
+
+```bash
+museai-acp login           # paste the hatch_sess cookie; verified before saving
+museai-acp whoami          # re-check the stored login against muse.ai
+museai-acp logout          # delete it
+```
+
+`login` requires no browser automation: you paste one cookie and it proves the cookie works by calling
+`api/auth/check` and `api/session` 鈥?the same two endpoints the gateway itself uses 鈥?before writing
+anything, so a reported success means the login genuinely works. A failed attempt never overwrites an
+existing login. Input echo is off, and the value never appears in logs or error messages.
+
 ## Configuration
 
 | Variable | Default | Meaning |
@@ -68,8 +81,8 @@ museai-acp --mock
 | `MUSEAI_WARM_POOL_SIZE` | `1` | Warm threads; `0` disables, max `2` |
 | `MUSEAI_MIN_INTERVAL_MS` | `800` | Minimum gap between upstream requests |
 | `MUSEAI_MAX_TOOL_STEPS` | `12` | Tool calls per turn before the loop stops |
-| `MUSEAI_ALLOW_OUTSIDE_CWD` | `false` | Escape hatch for the path sandbox — leave off |
-| `MUSEAI_LOG_LEVEL` | `INFO` | `DEBUG` … `ERROR` |
+| `MUSEAI_ALLOW_OUTSIDE_CWD` | `false` | Escape hatch for the path sandbox 鈥?leave off |
+| `MUSEAI_LOG_LEVEL` | `INFO` | `DEBUG` 鈥?`ERROR` |
 
 The full table, plus the security model and the risks section, is in the
 [README](https://github.com/ana52070/museai-acp#configuration).
@@ -79,20 +92,45 @@ The full table, plus the security model and the risks section, is in the
 | Gate | Result |
 | :--- | :--- |
 | `ruff check .` | clean |
-| `pytest` | **170 passed** |
-| `museai-acp --selftest` | `ok: true` — 10 pass, 0 fail, 1 skip (`muse_login`, no credentials on the build host) |
-| `scripts/e2e_codeg_browser.py` | 37 passed, 0 failed (CI: 28 passed / 1 skipped — no Codeg transcript there) |
-| `uv build` | `museai_acp-0.1.1-py3-none-any.whl` + `sdist` |
-| Live Codeg UI E2E (`--mock`) | 4 scenarios pass — see [`E2E_TEST_REPORT.md`](E2E_TEST_REPORT.md) |
-| Live muse.ai E2E | **skipped** — no account credentials on the build host |
+| `pytest` | **219 passed** |
+| `museai-acp --selftest` | `ok: true` 鈥?10 pass, 0 fail, 1 skip (`muse_login`, no credentials on the build host) |
+| `scripts/e2e_codeg_browser.py` | 37 passed, 0 failed (CI: 28 passed / 1 skipped 鈥?no Codeg transcript there) |
+| Login flow E2E against a local muse.ai stand-in | 19 checks pass 鈥?paste 鈫?verify 鈫?save 鈫?whoami 鈫?reject bad 鈫?logout |
+| `uv build` | `museai_acp-0.1.2-py3-none-any.whl` + `sdist` |
+| Live Codeg UI E2E (`--mock`) | 4 scenarios pass 鈥?see [`E2E_TEST_REPORT.md`](E2E_TEST_REPORT.md) |
+| Live muse.ai turn | **skipped** 鈥?no account on the build host (but the real endpoint *is* reachable from it: a bogus `hatch_sess` is answered with a genuine HTTP 401) |
+
+### Added in v0.1.2 鈥?a real login command
+
+Before this release, `museai-acp login` just shelled out to `muse-cli auth export`. That was the wrong
+shape for an adapter launched by a chat client, for three reasons:
+
+1. It needed the `muse-cli` **executable** on `PATH` 鈥?people installed the library and got
+   *"muse-cli is not on PATH"*.
+2. That command reads cookies **out of a browser profile**, which on Windows/Linux needs Chrome remote
+   debugging plus the Node package `agent-browser`, and requires you to already be logged in to muse.ai
+   inside a local browser.
+3. It never checked whether the exported cookies actually worked.
+
+Now `login` asks for the one cookie the gateway needs (`hatch_sess`), verifies it against
+`api/auth/check` + `api/session` 鈥?the same two calls the gateway makes 鈥?and only then writes the file
+`0600` with a `.bak`. `whoami` re-checks an existing login; `logout` removes it. `--selftest`'s
+`muse_login` check now really verifies too: it reports **fail** for an expired cookie instead of quietly
+passing on the mere existence of a file.
+
+Accepting input is deliberately forgiving, because copy-paste is where this usually goes wrong: a
+`Cookie:` header value, a Netscape jar, a `{"cookies": {...}}` JSON export, quoted strings, and stray
+BOM/zero-width characters all parse correctly. (The BOM case was a real bug found while testing 鈥?a
+PowerShell pipe prepended one, so `hatch_sess` arrived as `\ufeffhatch_sess` and a perfectly good paste
+looked like a missing cookie.)
 
 ### Fixed since v0.1.0
 
 - **`print-codeg-config` emitted a distribution Codeg rejects.** It produced
-  `{"binary": {"<platform>": {"command": …}}}`, which the API answers with HTTP 422
+  `{"binary": {"<platform>": {"command": 鈥}}`, which the API answers with HTTP 422
   (`missing field 'archive'`); and the alternative of naming the bare package fails preflight with
   *"museai-acp was not found in the package registry"* because the package is not on PyPI. It now emits
-  `{"uvx": {"package": "<checkout path>", "cmd": "museai-acp", …}}`, the shape the recorded E2E
+  `{"uvx": {"package": "<checkout path>", "cmd": "museai-acp", 鈥}`, the shape the recorded E2E
   registration actually used. `tests/test_cli.py` pins both traps.
 - **The release shipped a stray `default.gitignore` asset.** hatchling writes a placeholder `.gitignore`
   into `dist/`, and the `dist/*` glob uploaded it alongside the wheel. Narrowed to `*.whl` and `*.tar.gz`,
@@ -100,24 +138,23 @@ The full table, plus the security model and the risks section, is in the
 - Release notes now live at `RELEASE_NOTES.md` rather than a version-stamped filename, so the workflow
   does not need editing for every release.
 
-If you already installed v0.1.0 and ran `print-codeg-config`, that config would not have registered —
-use v0.1.1. Nothing else changed: the ACP server, transport, pool, parser, tools and security layers are
-byte-identical between the two releases.
+If you already installed v0.1.0 and ran `print-codeg-config`, that config would not have registered 鈥?use v0.1.2. The ACP server, transport, pool, parser, tools and security layers are unchanged since
+v0.1.0; what changed is the CLI: the config generator (v0.1.1) and login (v0.1.2).
 
 ## Known limitations
 
 - The upstream is an **unofficial, reverse-engineered gateway** (via `muse-cli`). Personal,
   low-frequency use only. It can break whenever muse.ai changes its protocol.
 - `load_session` is not implemented: ACP session history is not resumable across adapter restarts.
-- `cloud_muse` mode is a pass-through — local tools are deliberately unavailable there.
+- `cloud_muse` mode is a pass-through 鈥?local tools are deliberately unavailable there.
 - No image or audio prompt content (`promptCapabilities` are `false`).
 
 ## Thanks
 
-- [nikships/muse-cli](https://github.com/nikships/muse-cli) — the Noise-XX WebSocket transport this
+- [nikships/muse-cli](https://github.com/nikships/muse-cli) 鈥?the Noise-XX WebSocket transport this
   project depends on as a normal library, not a vendored copy.
-- [www222fff/muse2api](https://github.com/www222fff/muse2api) — the warm-session-pool idea.
-- [agentclientprotocol/python-sdk](https://github.com/agentclientprotocol/python-sdk) — ACP v1.
+- [www222fff/muse2api](https://github.com/www222fff/muse2api) 鈥?the warm-session-pool idea.
+- [agentclientprotocol/python-sdk](https://github.com/agentclientprotocol/python-sdk) 鈥?ACP v1.
 
 ## License
 
