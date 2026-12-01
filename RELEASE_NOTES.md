@@ -27,7 +27,8 @@ tunnel, no headless browser.
   `configOptions` selector, switchable mid-session.
 - **Four sandboxed tools.** `list_files`, `read_file`, `edit_file`, `run_shell`, each rendered as a
   proper ACP tool card with unified diffs for edits.
-- **Warm thread pool.** A pre-warmed muse.ai thread answers in ~5 s instead of 20–40 s.
+- **Warm thread pool.** A pre-warmed muse.ai thread cuts the first-token tail; measured 1.8–3.8 s warm
+  against 3.3–3.5 s cold, a **1.17×** median improvement — not the 4–8× the docs used to claim.
   `MUSEAI_WARM_POOL_SIZE` defaults to `1`, `0` disables it, hard cap `2`.
 - **Streaming `<muse_tool>` parser.** Tool tags are consumed incrementally and never leak into the
   text stream the client sees, even when a closing tag is split across chunks.

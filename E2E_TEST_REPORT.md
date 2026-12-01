@@ -265,8 +265,9 @@ What still needs a human with an account:
 
 1. A successful `login` end-to-end — real cookie → `access_token` → `vm_id` → file saved → 11/11.
 2. A real `session/prompt` producing a genuine `message.assistant` reply with real first-token latency.
-3. The warm pool actually shortening a second turn (expected ~5 s vs 20–40 s cold) — the pool's own logic
-   is unit-tested and its counters are visible in `/status`, but the upstream timing is not.
+3. ~~The warm pool actually shortening a second turn~~ — **since measured**: 3 cold + 3 warm turns gave
+   3.3–3.5 s vs 1.8–3.8 s first token, a 1.17× median. The pool's own logic is unit-tested and its
+   counters are visible in `/status`.
 4. `cloud_muse` mode reaching the real cloud agent's browsing / Muse Mail / Goals abilities.
 
 The login flow itself was exercised end-to-end against a local stand-in for muse.ai's two endpoints

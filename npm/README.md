@@ -66,7 +66,7 @@ flowchart LR
 
 ### The warm-thread trick
 
-A cold muse.ai thread needs 20–40 seconds before its first token; a warmed one needs about five. So on startup `museai-acp` asynchronously creates `MUSEAI_WARM_POOL_SIZE` (default 1, max 2) scratch side chats and sends each one throwaway message. When a client opens a session, it gets a warm thread immediately and the pool refills in the background. Every thread the adapter creates is deleted on `session/close` or process exit, so your real muse.ai conversation list stays clean.
+A freshly created muse.ai thread pays a setup cost before its first token. Measured on a real account the gap is modest — 3.3–3.5 s cold against 1.8–3.8 s warm, a 1.17× median — but the warm path also removes the worst-case tail. So on startup `museai-acp` asynchronously creates `MUSEAI_WARM_POOL_SIZE` (default 1, max 2) scratch side chats and sends each one throwaway message. When a client opens a session, it gets a warm thread immediately and the pool refills in the background. Every thread the adapter creates is deleted on `session/close` or process exit, so your real muse.ai conversation list stays clean.
 
 ### Why tool tags instead of the cloud sandbox
 
