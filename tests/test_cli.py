@@ -81,6 +81,61 @@ def test_codeg_config_keeps_human_output_off_stdout() -> None:
     assert "Paste this into Codeg" in result.stderr
 
 
+# --------------------------------------------------------------------------- #
+# the npx distribution
+# --------------------------------------------------------------------------- #
+
+def test_npx_config_matches_the_schema_codeg_actually_consumes() -> None:
+    """Pin the shape against Codeg's ACP registry, which is the real authority.
+
+    Every npm-distributed agent in
+    ``cdn.agentclientprotocol.com/registry/v1/latest/registry.json`` is
+    ``{"package": "<name>@<version>", "args": [...], "env": {...}}`` and nothing
+    else -- there is no ``cmd`` key in an ``npx`` block. Emitting a ``uvx``-shaped
+    object under ``npx`` would be accepted as JSON and then fail at spawn time.
+    """
+    spec = json.loads(run_cli("print-codeg-config", "--npx").stdout)
+    distribution = spec["distribution"]
+
+    assert set(distribution) == {"npx"}, sorted(distribution)
+    npx = distribution["npx"]
+
+    assert set(npx) <= {"package", "args", "env"}, sorted(npx)
+    assert "cmd" not in npx, "npx blocks have no cmd key; npx derives it from bin"
+
+    package = npx["package"]
+    assert package.startswith("museai-acp@"), package
+    # An explicit version: a future breaking release must not silently change
+    # what an existing Codeg config runs.
+    version = package.split("@", 1)[1]
+    assert version == spec["version"], f"{version} != {spec['version']}"
+
+
+def test_npx_config_needs_no_local_checkout() -> None:
+    """The whole point of the npm form: it must not reference this machine."""
+    spec = json.loads(run_cli("print-codeg-config", "--npx").stdout)
+    package = spec["distribution"]["npx"]["package"]
+
+    assert str(REPO_ROOT) not in package, (
+        "the npx distribution must be installable from npm, not tied to a checkout"
+    )
+    assert "\\" not in package and "/" not in package, (
+        f"{package} looks like a path, not a package spec"
+    )
+
+
+def test_npx_config_mock_adds_the_flag() -> None:
+    spec = json.loads(run_cli("print-codeg-config", "--npx", "--mock").stdout)
+    assert spec["name"].endswith("(mock)")
+    assert spec["distribution"]["npx"]["args"] == ["--mock"]
+
+
+def test_uvx_remains_the_default() -> None:
+    """--npx is opt-in; the default must stay the local-checkout form."""
+    spec = json.loads(run_cli("print-codeg-config").stdout)
+    assert set(spec["distribution"]) == {"uvx"}
+
+
 @pytest.mark.parametrize("flag", ["--version", "--help"])
 def test_meta_flags_exit_zero(flag: str) -> None:
     result = run_cli(flag)

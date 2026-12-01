@@ -239,18 +239,43 @@ The mock upstream drives the full protocol — streaming text, tool cards, permi
 Generate a config with the absolute path already filled in:
 
 ```bash
-museai-acp print-codeg-config           # real muse.ai
-museai-acp print-codeg-config --mock    # no-account version
+museai-acp print-codeg-config --npx     # npm distribution (recommended) - no Python
+museai-acp print-codeg-config           # uvx, pointing at this checkout
+museai-acp print-codeg-config --mock    # no-account version (either form)
 ```
 
-Paste the output into **Codeg → Settings → Agents → Add custom agent → JSON**. It looks like this:
+Paste the output into **Codeg → Settings → Agents → Add custom agent → JSON**, or into the
+**分发信息 (JSON)** box of the **编辑智能体** dialog if the agent already exists.
+
+The `--npx` form, now that the package is on npm:
+
+```json
+{
+  "id": "museai-acp",
+  "name": "museai-acp (muse.ai)",
+  "version": "0.1.5",
+  "distribution": {
+    "npx": {
+      "package": "museai-acp@0.1.5",
+      "args": [],
+      "env": {}
+    }
+  }
+}
+```
+
+It needs no Python and no checkout: Codeg runs `npm install -g museai-acp@0.1.5` itself, then uses
+the resulting launcher. The version is pinned inside `package` on purpose — a later breaking release
+cannot silently change what an existing config runs; bump it yourself to upgrade.
+
+If you would rather use the local-form distribution, the default `uvx` output looks like this:
 
 ```json
 {
   "id": "museai-acp",
   "name": "museai-acp (muse.ai)",
   "description": "ACP adapter for Meta muse.ai personal agents. …",
-  "version": "0.1.0",
+  "version": "0.1.5",
   "distribution": {
     "uvx": {
       "package": "/path/to/your/museai-acp",
@@ -262,13 +287,19 @@ Paste the output into **Codeg → Settings → Agents → Add custom agent → J
 }
 ```
 
-Two things about that shape are deliberate, and both were learned the hard way during the recorded E2E run:
+Details worth knowing, all learned from failures:
 
-* **`uvx`, not `binary`.** Codeg's `binary` distribution requires an `archive` URL; a bare local
-  `command` is rejected with HTTP 422 (`missing field 'archive'`).
-* **A path, not `museai-acp`.** The package is not on PyPI, so `uvx` given the bare name fails preflight
-  with *"museai-acp was not found in the package registry"*. `cmd` names the executable uvx should run
-  from the resolved environment.
+* **`npx` blocks have no `cmd` key.** The shape is `package` + optional `args`/`env`, matching the
+  ACP registry (`cdn.agentclientprotocol.com/registry/v1/latest/registry.json`). Codeg derives the
+  executable from the package's `bin`. An extra `cmd` in an `npx` block does no harm but means nothing.
+* **`uvx` needs a path, not `museai-acp`.** The Python package is not on PyPI, so `uvx` given the bare
+  name fails preflight with *"museai-acp was not found in the package registry"*. `cmd` names the
+  executable uvx should run.
+* **`binary` needs an `archive` URL.** A bare local `command` is rejected with HTTP 422
+  (`missing field 'archive'`), so that form is not offered.
+* **Click 安装 once after switching to `npx`.** Until the package is installed globally Codeg reports
+  the version check as FAIL ("本地：未安装"). It runs `npm install -g museai-acp@<version>` for you;
+  after that the badge clears — if it does not, restart Codeg, which caches its npm prefix.
 
 Then open a folder, start a session with that agent, and you should see **Mode** and **Approval** selectors.
 

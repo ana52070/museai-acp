@@ -254,23 +254,31 @@ def resolve_executable() -> str:
     return f"{sys.executable} -m {PROG.replace('-', '_')}"
 
 
-def codeg_config(*, mock: bool = False, cwd: str | None = None) -> dict:
+def codeg_config(*, mock: bool = False, cwd: str | None = None,
+                 npx: bool = False) -> dict:
     """A Codeg custom-agent spec for this adapter.
 
     Codeg's custom-agent form takes a ``distribution`` with one of three shapes:
     ``uvx``, ``npx`` or ``binary``. ``binary`` requires an ``archive`` URL -
     a bare local ``command`` is rejected by the API with HTTP 422 (``missing
     field `archive` ``), which is exactly what an early version of this
-    function emitted. ``uvx`` with a local path preflights clean and is what
-    the recorded E2E run used, so that is what we generate.
+    function emitted.
 
-    The path is this installation's, not a registry name: the package is not on
-    PyPI, so ``uvx`` would otherwise fail with "was not found in the package
-    registry". ``cmd`` names the executable uvx should run from the resolved
-    environment, and ``args`` carries ``--mock`` when asked.
+    ``npx`` is the shape to use now that the package is on npm: it needs only
+    ``package`` plus optional ``args``/``env``, and Codeg resolves the version
+    itself. ``package`` carries an explicit version so a future breaking release
+    cannot change what an existing config runs. The ``npx`` form is verified
+    against Codeg's own ACP registry schema
+    (``cdn.agentclientprotocol.com/registry/v1/latest/registry.json``), where
+    every npm-distributed agent looks like ``{"package": "name@version",
+    "args": [...]}``.
+
+    ``uvx`` points at this checkout instead, with ``cmd`` naming the executable
+    uvx should run from the resolved environment. That path is this
+    installation's, not a registry name: the Python package is not on PyPI, so
+    ``uvx`` with a bare name would fail with "was not found in the package
+    registry". Asking for --npx avoids that entirely.
     """
-    project_root = _project_root()
-    package = str(project_root) if project_root is not None else PROG
     args = ["--mock"] if mock else []
 
     spec = {
@@ -283,15 +291,28 @@ def codeg_config(*, mock: bool = False, cwd: str | None = None) -> dict:
             else "Offline mock upstream for UI testing; needs no muse.ai account."
         ),
         "version": __version__,
-        "distribution": {
+    }
+
+    if npx:
+        spec["distribution"] = {
+            "npx": {
+                "package": f"{PROG}@{__version__}",
+                "args": args,
+                "env": {},
+            }
+        }
+    else:
+        project_root = _project_root()
+        package = str(project_root) if project_root is not None else PROG
+        spec["distribution"] = {
             "uvx": {
                 "package": package,
                 "cmd": PROG,
                 "args": args,
                 "env": {},
             }
-        },
-    }
+        }
+
     if cwd:
         spec["defaultCwd"] = cwd
     return spec
@@ -313,13 +334,22 @@ def _project_root() -> Path | None:
 
 
 def cmd_print_codeg_config(args: argparse.Namespace) -> int:
-    spec = codeg_config(mock=args.mock)
+    spec = codeg_config(mock=args.mock, npx=args.npx)
     print(json.dumps(spec, indent=2))
+    if args.npx:
+        hint = (
+            "The `npx` distribution installs from npm, so it needs no Python and\n"
+            f"no checkout. It runs `npx {spec['distribution']['npx']['package']}`.\n"
+        )
+    else:
+        hint = (
+            "The `uvx` distribution points at this checkout, with `cmd` naming the\n"
+            "executable uvx should run from it. Add --npx for the npm version.\n"
+        )
     print(
         "\nPaste this into Codeg: Settings -> Agents -> Add custom agent -> JSON.\n"
-        "The `uvx` distribution points at this checkout, with `cmd` naming the\n"
-        "executable uvx should run from it.\n"
-        f"Executable resolved to: {resolve_executable()}\n"
+        + hint
+        + f"Executable resolved to: {resolve_executable()}\n"
         "Tip: `museai-acp print-codeg-config --mock` gives a no-account version "
         "for UI testing.",
         file=sys.stderr,
@@ -375,6 +405,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="run offline self-checks and print a JSON report")
     parser.add_argument("--force", action="store_true",
                         help="login: replace an already stored login")
+    parser.add_argument("--npx", action="store_true",
+                        help="print-codeg-config: emit the npm (npx) distribution "
+                             "instead of the local uvx one")
     parser.add_argument("--log-level", default=None,
                         help="DEBUG, INFO, WARNING, ERROR (default: INFO)")
     parser.add_argument("--version", action="version", version=f"{PROG} {__version__}")

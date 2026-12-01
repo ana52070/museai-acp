@@ -228,18 +228,43 @@ Mock 上游能在完全离线下驱动整套协议 —— 流式文本、工具�
 ### Codeg
 
 ```bash
-museai-acp print-codeg-config           # 真实 muse.ai
-museai-acp print-codeg-config --mock    # 无账号版本
+museai-acp print-codeg-config --npx     # npm 分发（推荐）—— 不需要 Python
+museai-acp print-codeg-config           # uvx，指向本仓库
+museai-acp print-codeg-config --mock    # 无账号版本（两种形式都可用）
 ```
 
-把输出粘贴到 **Codeg → Settings → Agents → Add custom agent → JSON**。输出长这样：
+把输出粘贴到 **Codeg → Settings → Agents → Add custom agent → JSON**；若智能体已存在，则粘贴到
+**编辑智能体** 对话框里的 **分发信息（JSON）** 输入框。
+
+包上了 npm 之后推荐用 `--npx`，输出长这样：
+
+```json
+{
+  "id": "museai-acp",
+  "name": "museai-acp (muse.ai)",
+  "version": "0.1.5",
+  "distribution": {
+    "npx": {
+      "package": "museai-acp@0.1.5",
+      "args": [],
+      "env": {}
+    }
+  }
+}
+```
+
+这种形式不需要 Python，也不需要仓库：Codeg 会自己执行 `npm install -g museai-acp@0.1.5`，然后用装好的
+启动器。版本号是刻意钉在 `package` 里的 —— 以后若发了不兼容版本，不会悄悄改变已有配置实际运行的东西；
+要升级请自己改这个版本号。
+
+如果你想继续用本地形式，默认的 `uvx` 输出是这样：
 
 ```json
 {
   "id": "museai-acp",
   "name": "museai-acp (muse.ai)",
   "description": "ACP adapter for Meta muse.ai personal agents. …",
-  "version": "0.1.0",
+  "version": "0.1.5",
   "distribution": {
     "uvx": {
       "package": "/path/to/your/museai-acp",
@@ -251,12 +276,18 @@ museai-acp print-codeg-config --mock    # 无账号版本
 }
 ```
 
-这个形状有两个地方是刻意的，都是 E2E 真机跑出来的教训：
+几个都是从踩坑里得来的点：
 
-- **用 `uvx` 不用 `binary`。** Codeg 的 `binary` distribution 必须有 `archive` 链接，
-  只给本地 `command` 会被接口以 HTTP 422 拒掉（`missing field 'archive'`）。
-- **给路径不给包名。** 包还没上 PyPI，`uvx` 用裸名字会在 preflight 阶段报
-  *"museai-acp was not found in the package registry"*。`cmd` 则指明 uvx 解析出环境后要跑哪个可执行文件。
+- **`npx` 块里没有 `cmd` 字段。** 形状就是 `package` 加可选 `args`/`env`，和 ACP 注册表
+  （`cdn.agentclientprotocol.com/registry/v1/latest/registry.json`）一致。可执行文件由 Codeg 从包的
+  `bin` 推导。在 `npx` 块里多写个 `cmd` 不报错，但没有任何作用。
+- **`uvx` 要给路径，不能给包名。** Python 包没上 PyPI，`uvx` 用裸名字会在 preflight 报
+  *"museai-acp was not found in the package registry"*。`cmd` 指明 uvx 解析出环境后要跑哪个可执行文件。
+- **`binary` 必须有 `archive` 链接。** 只给本地 `command` 会被 HTTP 422 拒掉
+  （`missing field 'archive'`），所以不提供这种形式。
+- **切成 `npx` 后要点一次「安装」。** 在包被全局安装之前，Codeg 会把版本检查标为 FAIL（"本地：未安装"）。
+  它会替你执行 `npm install -g museai-acp@<version>`，装完标记就消失 —— 如果没消失，重启 Codeg，
+  它缓存了 npm prefix。
 
 然后打开一个文件夹、用该 Agent 新建会话，界面上应出现 **Mode** 与 **Approval** 下拉框。
 
