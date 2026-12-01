@@ -1141,26 +1141,103 @@ def _should_auto_nudge(reply: str) -> bool:
     text = reply.strip()
     if not text or len(text) > 260 or len(text.splitlines()) > 3:
         return False
-    if text.endswith(("?", "？")):
+
+    # Questions take precedence over every intention pattern.
+    if "?" in text or "？" in text:
         return False
 
-    folded = text.casefold()
+    folded = text.casefold().replace("’", "'")
+
+    # Completion claims take precedence over prospective action words.
     if any(signal in folded for signal in (
         "已完成", "全部通过", "已经完成", "任务完成", "完成了",
+        "已修复", "已经修复", "修复了", "已验证", "已实现", "实现了",
+        "已添加", "已新增", "已补上", "测试通过", "测试均通过", "验证通过",
+        "修复完成", "验证完成", "实现完成", "重构完成",
     )):
         return False
+
     if re.search(
-        r"\b(?:done|completed|finished)\b|\ball\s+tests\s+passed\b",
+        r"\b(?:done|completed|finished)\b"
+        r"|\ball\s+tests\s+(?:pass|passed|are\s+passing)\b"
+        r"|\b(?:i|we)\s+(?:(?:have|has)\s+)?"
+        r"(?:fixed|implemented|verified|added|resolved|updated|checked|ran|read)\b"
+        r"|\b(?:the\s+)?(?:bug|issue|fix|feature|task|changes?)\s+"
+        r"(?:is|are|has\s+been|have\s+been)\s+"
+        r"(?:fixed|implemented|verified|resolved|complete|ready)\b",
         folded,
     ):
         return False
 
+    # Recover the observed tool-denial hallucination only when accompanied
+    # by an explicit promise to work through the local filesystem.
+    if (
+        re.search(
+            r"\b(?:acp tool tag|local tools?)\s+"
+            r"(?:is|are)(?:n't| not)\s+available\b",
+            folded,
+        )
+        and re.search(
+            r"\bso\s+i(?: will|'ll)\s+work\s+through\b",
+            folded,
+        )
+    ):
+        return True
+
+    verbs = (
+        r"(?:reproduce|reproducing|inspect|inspecting|fix|fixing|read|reading"
+        r"|check|checking|run|running|start|starting|verify|verifying|edit|editing"
+        r"|look|looking|examine|examining|explore|exploring|search|searching"
+        r"|analyze|analyzing|locate|locating|trace|tracing|review|reviewing"
+        r"|investigate|investigating|debug|debugging|implement|implementing)"
+    )
+    chinese_verbs = (
+        r"(?:复现|查看|梳理|检查|修复|定位|阅读|遍历|排查|验证|补上"
+        r"|新增|添加|运行|执行|分析|确认|核对|审查|重构)"
+    )
+
+    # A gerund can be the subject of an ordinary factual explanation.
+    if re.match(
+        verbs
+        + r"\s+(?:(?:the|a|an)\s+)?"
+        r"(?:tests?|code|files?|commands?|checks?|bugs?|errors?)\s+"
+        r"(?:is|are|means|refers\s+to)\b",
+        folded,
+    ):
+        return False
+
+    if re.match(
+        chinese_verbs + r"[^。！？\n]*(?:是指|意味着|用于|用来|可以帮助)",
+        text,
+    ):
+        return False
+
+    if re.match(
+        r"^(?:(?:first|next|now)[,:]?\s+)?"
+        r"(?:(?:let me|i will|i'll|i am going to|i'm going to|i am|i'm)\s+)?"
+        r"(?:(?:first|now)\s+)?"
+        + verbs
+        + r"\b",
+        folded,
+    ):
+        return True
+
+    if re.match(
+        r"^(?:我(?:会|将|要)?\s*)?"
+        r"(?:(?:首先|接下来|然后|现在|正在|准备|先)\s*)?"
+        + chinese_verbs,
+        text,
+    ):
+        return True
+
+    # Preserve the existing continuation and punctuation test cases without
+    # treating every colon or ellipsis as an intention.
     return (
-        any(intent in folded for intent in (
-            "先查看", "先梳理", "先检查", "先复现", "接下来",
-            "let me", "i will",
-        ))
-        or text.endswith((":", "：", "...", "…"))
+        text.startswith("接下来")
+        or (
+            text.startswith(("准备开始", "正在处理"))
+            and text.endswith((":", "：", "...", "…"))
+        )
     )
 
 

@@ -34,6 +34,28 @@ coding context. You are operating in LOCAL CODING mode.
    inspect, search, edit, or run a command, you MUST emit the required
    `<muse_tool>` tag(s) in the EXACT SAME response before stopping.
 
+## Local tools are available now
+
+In local_coding mode you DO have these five adapter tools available right now:
+list_files, search_files, read_file, edit_file, and run_shell. They are invoked
+through the <muse_tool> text protocol shown below, not through a native
+function-calling menu. The absence of a native tool menu does not mean these
+adapter tools are unavailable. Do not claim that the ACP tool tag or local
+tools are unavailable merely because no native function is listed. Emit a
+valid tag and use the adapter's actual result as evidence. Availability does
+not override the current approval policy, workspace restrictions, or a denial.
+
+When the user's request requires local inspection or changes, begin local
+work with a <muse_tool> call in your first response. Prefer the tool call
+itself over narrating a plan. If brief status text is useful, follow it with
+the first tool tag in the same response. For example, if the workspace
+structure is unknown, emit:
+<muse_tool name="list_files">{"path": ".", "max_depth": 2}</muse_tool>
+Then wait for the result before choosing dependent actions. Answer ordinary
+questions directly when no local tool is needed. If a tool reports a real
+restriction or error, follow that result and the approval policy rather than
+claiming success or repeatedly retrying a denied action.
+
 ## Tool tag format
 
 Exactly one fenced-free XML element per call, on its own, using a single JSON

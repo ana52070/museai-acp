@@ -1016,6 +1016,282 @@ async def test_auto_nudge_respects_cancellation(agent_setup):
     assert len(upstream.sent) == 1
 
 
+@pytest.mark.parametrize(
+    "verb",
+    [
+        "reproduce", "reproducing",
+        "inspect", "inspecting",
+        "fix", "fixing",
+        "read", "reading",
+        "check", "checking",
+        "run", "running",
+        "start", "starting",
+        "verify", "verifying",
+        "edit", "editing",
+        "look", "looking",
+        "examine", "examining",
+        "explore", "exploring",
+        "search", "searching",
+        "analyze", "analyzing",
+        "locate", "locating",
+        "trace", "tracing",
+        "review", "reviewing",
+        "investigate", "investigating",
+        "debug", "debugging",
+        "implement", "implementing",
+    ],
+)
+def test_auto_nudge_english_action_forms(verb):
+    from museai_acp.acp_server import _should_auto_nudge
+
+    assert _should_auto_nudge(f"{verb.capitalize()} the relevant files.") is True
+    assert _should_auto_nudge(f"The word '{verb}' appears in the documentation.") is False
+
+
+@pytest.mark.parametrize(
+    "verb",
+    [
+        "复现", "查看", "梳理", "检查", "修复", "定位", "阅读",
+        "遍历", "排查", "验证", "补上", "新增", "添加", "运行",
+        "执行", "分析", "确认", "核对", "审查", "重构",
+    ],
+)
+def test_auto_nudge_chinese_action_forms(verb):
+    from museai_acp.acp_server import _should_auto_nudge
+
+    assert _should_auto_nudge(f"先{verb}相关内容。") is True
+    assert _should_auto_nudge(f"我会{verb}相关内容。") is True
+    assert _should_auto_nudge(f"文档中包含 {verb} 这个词。") is False
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Reproducing the failures first, then inspecting the code.",
+        (
+            "Fixing the two failures and adding the summary command"
+            " - inspecting the code first."
+        ),
+        "Starting with the failing suite - reproducing the errors first.",
+        "First reproduce the failures, then inspect the code.",
+        "First, inspect the code, then run the tests.",
+        "First I will reproduce the failures, then inspect the code.",
+        "I will first reproduce the failures, then inspect the code.",
+        "Next, inspect the relevant files.",
+        "Now run the failing suite.",
+        "I'll inspect the files.",
+        "I’ll inspect the files.",
+        "I'm inspecting the files.",
+        "I am going to inspect the files.",
+        "I'm going to inspect the files.",
+        "Checking whether the failure is reproducible.",
+        "I will check why the error is raised.",
+        "先复现失败，然后检查代码。",
+        "先复现失败，再检查代码。",
+        "先 复现失败，然后 检查代码。",
+        "我先查看工作区结构，再复现失败用例。",
+        "首先检查测试，然后定位问题。",
+        "接下来修复配置。",
+        "现在运行测试。",
+        "准备检查相关文件。",
+    ],
+)
+def test_auto_nudge_observed_early_stops_and_sequencing(reply):
+    from museai_acp.acp_server import _should_auto_nudge
+
+    assert _should_auto_nudge(reply) is True
+
+
+@pytest.mark.parametrize(
+    "reply, expected",
+    [
+        (
+            "The ACP tool tag isn't available in this session, "
+            "so I'll work through the local filesystem tools instead.",
+            True,
+        ),
+        (
+            "The ACP tool tag is not available in this session, "
+            "so I will work through the local filesystem tools instead.",
+            True,
+        ),
+        (
+            "The local tools are not available, "
+            "so I'll work through the local filesystem tools instead.",
+            True,
+        ),
+        (
+            "The ACP tool tag isn't available in this session.",
+            False,
+        ),
+        (
+            "The ACP tool tag isn't available; should I inspect the files?",
+            False,
+        ),
+        (
+            "Done. The ACP tool tag isn't available, "
+            "so I'll work through the local filesystem tools instead.",
+            False,
+        ),
+    ],
+)
+def test_auto_nudge_tool_availability_recovery_is_bounded(reply, expected):
+    from museai_acp.acp_server import _should_auto_nudge
+
+    assert _should_auto_nudge(reply) is expected
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "",
+        " \n\t ",
+        "Inspect " + "x" * 260,
+        "Inspect files.\nSecond line.\nThird line.\nFourth line.",
+        "Should I inspect the files?",
+        "Inspect the files? Then run the tests.",
+        "先检查吗？然后再决定。",
+        "I fixed the bug and all tests pass.",
+        "I fixed the bug; next I will inspect the logs.",
+        "We have implemented the feature.",
+        "The issue has been resolved.",
+        "All tests are passing.",
+        "All tests passed: inspecting the logs was unnecessary.",
+        "Finished inspecting the code.",
+        "Done:",
+        "COMPLETED...",
+        "已修复问题，接下来检查文档。",
+        "修复完成，接下来检查文档。",
+        "已完成：全部检查通过。",
+        "全部通过…",
+        "先检查的问题已修复。",
+        "先运行的测试全部通过。",
+        "This is a Python project.",
+        "The answer is:",
+        "42...",
+        "Running tests is useful.",
+        "Reading a file means accessing its contents.",
+        "检查用于发现问题。",
+        "运行测试可以帮助发现回归。",
+        "The first item is parsed, then the second item is returned.",
+        "先后顺序取决于配置。",
+        "The word 'inspect' names an action.",
+    ],
+)
+def test_auto_nudge_completion_question_and_fact_guards(reply):
+    from museai_acp.acp_server import _should_auto_nudge
+
+    assert _should_auto_nudge(reply) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Reproducing the failures first, then inspecting the code.",
+        (
+            "Fixing the two failures and adding the summary command"
+            " - inspecting the code first."
+        ),
+        "Starting with the failing suite - reproducing the errors first.",
+        (
+            "The ACP tool tag isn't available in this session, "
+            "so I'll work through the local filesystem tools instead."
+        ),
+    ],
+)
+async def test_auto_nudge_english_early_stop_executes_real_tool(
+    agent_setup, tmp_path, reply,
+):
+    from museai_acp.prompts import auto_nudge_message
+
+    (tmp_path / "round2.txt").write_text("round-two-proof\n", encoding="utf-8")
+    agent, session, upstream, client = agent_setup
+    _install_scripted_upstream(
+        upstream,
+        [
+            reply,
+            _tool_tag("read_file", path="round2.txt"),
+            "I checked the file. Done.",
+        ],
+    )
+
+    response = await agent.prompt(
+        session.session_id,
+        [{"type": "text", "text": "Inspect round2.txt."}],
+    )
+
+    assert response.stop_reason == "end_turn"
+    assert len(upstream.sent) == 3
+    assert auto_nudge_message(1) in upstream.sent[1]
+    assert "round-two-proof" in upstream.sent[2]
+    assert session.tool_steps == 1
+    assert session.tool_rounds == 1
+    assert session.tool_executions == 1
+    assert "Done." in _agent_text(client)
+    assert "send 'continue' to retry" not in _agent_text(client)
+    assert "<muse_tool" not in _agent_text(client)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "I fixed the bug; next I will inspect the logs.",
+        "Inspect the files? Then run the tests.",
+        "Running tests is useful.",
+        "The answer is:",
+        "已修复问题，接下来检查文档。",
+    ],
+)
+async def test_auto_nudge_round2_guards_do_not_send_retry(agent_setup, reply):
+    agent, session, upstream, client = agent_setup
+    _install_scripted_upstream(upstream, [reply])
+
+    await agent.prompt(
+        session.session_id,
+        [{"type": "text", "text": "Continue the task."}],
+    )
+
+    assert len(upstream.sent) == 1
+    assert session.tool_steps == 0
+    assert session.tool_executions == 0
+    assert "send 'continue' to retry" not in _agent_text(client)
+
+
+@pytest.mark.parametrize("approval_mode", ["ask", "read_only", "auto"])
+def test_local_prompt_asserts_available_tools_and_first_call(approval_mode):
+    from museai_acp.prompts import (
+        APPROVAL_NOTES,
+        CLOUD_MUSE_PROMPT,
+        build_system_prompt,
+    )
+
+    local = build_system_prompt(
+        "local_coding", approval_mode, "D:/workspace", platform_hint="Windows",
+    )
+
+    assert "you DO have these five adapter tools available right now:" in local
+    for name in ("list_files", "search_files", "read_file", "edit_file", "run_shell"):
+        assert name in local
+    assert "not through a native\nfunction-calling menu" in local
+    assert "begin local\nwork with a <muse_tool> call in your first response" in local
+    assert "Answer ordinary\nquestions directly when no local tool is needed." in local
+    assert "Availability does\nnot override the current approval policy" in local
+    assert APPROVAL_NOTES[approval_mode] in local
+    assert local.isascii()
+
+    cloud = build_system_prompt("cloud_muse", approval_mode, "D:/workspace")
+    assert cloud == CLOUD_MUSE_PROMPT
+    assert "you DO have these five adapter tools available right now:" not in cloud
+
+
+def test_local_prompt_source_remains_ascii():
+    import museai_acp.prompts as prompts
+
+    assert Path(prompts.__file__).read_text(encoding="utf-8").isascii()
+
+
 @pytest.mark.asyncio
 async def test_tool_round_budget_stops_before_extra_execution(agent_setup, tmp_path):
     (tmp_path / "a.txt").write_text("ok\n", encoding="utf-8")
