@@ -18,6 +18,13 @@
  *
  * 4. **No postinstall for source installs.** If the binary is already present (a
  *    local build, or a repeated install) we do nothing.
+ *
+ * 5. **Resume, do not restart.** The payload is ~40 MB and the connection is not
+ *    always reliable: on the network this was developed on, a plain
+ *    `https.get` + `pipeline` died with `read ECONNRESET` mid-transfer and the
+ *    whole install degraded to "download it manually". Retries alone would still
+ *    throw away 30 MB of progress each time, so a dropped transfer resumes with a
+ *    `Range` request from the byte we already have.
  */
 
 "use strict";
@@ -82,7 +89,7 @@ function proxyAgent() {
   }
 }
 
-function httpsGet(url, agent, redirects = 0) {
+function httpsGet(url, agent, redirects = 0, extraHeaders = {}) {
   // Both protocols: GitHub is https, but an internal mirror or a proxy endpoint may
   // be plain http, and refusing those made the base-override useless.
   const client = url.startsWith("http:") ? require("node:http") : require("node:https");
@@ -95,16 +102,20 @@ function httpsGet(url, agent, redirects = 0) {
       url,
       {
         agent: agent || undefined,
-        headers: { "user-agent": `museai-acp-npm/${VERSION}` },
+        headers: { "user-agent": `museai-acp-npm/${VERSION}`, ...extraHeaders },
         timeout: 60000,
       },
       (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           res.resume();
-          resolve(httpsGet(res.headers.location, agent, redirects + 1));
+          // A cross-host redirect (GitHub -> S3) must not carry the Range header
+          // blindly; harmless in practice, but re-send it so a resumed transfer
+          // stays resumed across the hop.
+          resolve(httpsGet(res.headers.location, agent, redirects + 1, extraHeaders));
           return;
         }
-        if (res.statusCode !== 200) {
+        // 206 is a partial response, which is exactly what a resume asks for.
+        if (res.statusCode !== 200 && res.statusCode !== 206) {
           res.resume();
           reject(new Error(`HTTP ${res.statusCode} for ${url}`));
           return;
@@ -115,6 +126,67 @@ function httpsGet(url, agent, redirects = 0) {
     req.on("timeout", () => req.destroy(new Error("timed out")));
     req.on("error", reject);
   });
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Download `url` to `dest`, resuming across dropped connections.
+ *
+ * A single attempt is not enough: a 40 MB body over a flaky link routinely loses
+ * the socket partway through, and the old code then threw the whole download away.
+ * Here each retry asks for the remaining bytes with `Range` and appends, so progress
+ * survives. If the host answers a ranged request with 200 (no range support), the
+ * file is truncated and the transfer restarts cleanly rather than corrupting.
+ */
+async function download(url, dest, agent) {
+  const attempts = 5;
+  let lastError = null;
+
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    let have = 0;
+    try {
+      have = (await fsp.stat(dest)).size;
+    } catch {
+      have = 0;
+    }
+
+    try {
+      if (have > 0) {
+        console.log(`museai-acp: resuming at ${have} bytes (attempt ${attempt}/${attempts})`);
+      }
+      const res = await httpsGet(url, agent, 0, have > 0 ? { range: `bytes=${have}-` } : {});
+
+      const append = have > 0 && res.statusCode === 206;
+      if (have > 0 && !append) {
+        // Server ignored the range; start over rather than produce a corrupt file.
+        console.log("museai-acp: server does not support resuming, restarting the download");
+        await fsp.rm(dest, { force: true });
+        have = 0;
+      }
+
+      const totalHeader = Number(res.headers["content-length"] || 0);
+      const total = append ? have + totalHeader : totalHeader;
+
+      await pipeline(res, createWriteStream(dest, { flags: append ? "a" : "w" }));
+
+      const actual = (await fsp.stat(dest)).size;
+      // Content-Length is the authority when present. When the host uses chunked
+      // encoding there is no length to compare against, so we can only accept it.
+      if (total && actual !== total) {
+        throw new Error(`truncated download: got ${actual} of ${total} bytes`);
+      }
+      return;
+    } catch (err) {
+      lastError = err;
+      if (attempt === attempts) break;
+      const wait = Math.min(1000 * 2 ** (attempt - 1), 8000);
+      console.log(`museai-acp: ${err.message} - retrying in ${wait} ms`);
+      await sleep(wait);
+    }
+  }
+
+  throw lastError || new Error("download failed");
 }
 
 async function extract(tarball, dest) {
@@ -158,19 +230,14 @@ async function main() {
   }
 
   const url = downloadUrl(asset);
-  const tmp = path.join(pkgRoot, ".download.tar.gz");
+  // Keyed by asset name: a partial file left over from a failed run of the *same*
+  // asset is resumable, but resuming one from a different version would splice two
+  // archives together. A fresh version therefore starts from zero.
+  const tmp = path.join(pkgRoot, `.download-${asset}`);
   console.log(`museai-acp: downloading ${asset}`);
 
   try {
-    const res = await httpsGet(url, proxyAgent());
-    const expected = Number(res.headers["content-length"] || 0);
-
-    await pipeline(res, createWriteStream(tmp));
-
-    const actual = (await fsp.stat(tmp)).size;
-    if (expected && actual !== expected) {
-      throw new Error(`truncated download: got ${actual} of ${expected} bytes`);
-    }
+    await download(url, tmp, proxyAgent());
 
     await extract(tmp, BIN_DIR);
     await fsp.rm(tmp, { force: true });

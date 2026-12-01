@@ -146,8 +146,11 @@ npm 安装脚本遵守 `npm_config_https_proxy` / `HTTPS_PROXY`；`MUSEAI_ACP_RE
 镜像而不是 GitHub：
 
 ```bash
-MUSEAI_ACP_RELEASE_BASE=https://my-mirror.example/museai-acp/v0.1.4 npm install -g museai-acp
+MUSEAI_ACP_RELEASE_BASE=https://my-mirror.example/museai-acp/v0.1.5 npm install -g museai-acp
 ```
+
+下载支持断点续传：40 MB 的包在不稳定网络上会用 `Range` 请求重试接着下，而不是每次从零开始；解包前
+还会校验字节数，截断的包会被拒绝而不是装上去。
 
 下载失败（域名被墙、断网）时 `npm install` 本身仍然成功，并打印 URL 和应该把二进制放到的确切路径。
 下载失败不会破坏安装。

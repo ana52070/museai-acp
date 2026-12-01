@@ -1,11 +1,14 @@
-# museai-acp v0.1.4
+# museai-acp v0.1.5
 
-**Fifth cut of the first public release.** An ACP (Agent Client Protocol) adapter that puts your own
+**Sixth cut of the first public release.** An ACP (Agent Client Protocol) adapter that puts your own
 [muse.ai](https://muse.ai) personal agent inside Codeg and Zed — single process, no public
 tunnel, no headless browser.
 
 > **Use this release.** v0.1.0's `print-codeg-config` emitted a Codeg distribution the API rejects, so
 > its generated config would not register. See *Fixed since v0.1.0* below.
+
+> **On npm:** `npm install -g museai-acp`. v0.1.4 was the first npm release; v0.1.5 fixes the install
+> failing on an unreliable connection (see below), so prefer this one.
 
 > Not to be confused with [`BrokkAi/muse-acp`](https://github.com/BrokkAi/muse-acp), which adapts
 > **Meta Muse Code** (a terminal coding tool). This project adapts **Meta `muse.ai`**, the personal
@@ -128,8 +131,30 @@ The full table, plus the security model and the risks section, is in the
 | **`cloud_muse` capabilities** | **PASS** — browsing (fetched a real page), Goals/Tasks, Muse Mail (named its real subcommands), image generation (~21 s) |
 | **Warm-pool benchmark** | 3 cold + 3 warm turns: 1.8–3.8 s vs 3.3–3.5 s first token, **1.17×** median |
 | **npm package** | `npm install -g` end to end in a throwaway prefix: downloads, unpacks, `--version` and `--selftest` both pass |
-| `uv build` | `museai_acp-0.1.4-py3-none-any.whl` + `sdist` |
+| `uv build` | `museai_acp-0.1.5-py3-none-any.whl` + `sdist` |
 | Live Codeg UI E2E (`--mock`) | 4 scenarios pass — see [`E2E_TEST_REPORT.md`](E2E_TEST_REPORT.md) |
+
+### Fixed in v0.1.5 — the npm install survived only a perfect network
+
+Found by installing v0.1.4 from the public registry the way a user would, which is the one thing the
+earlier local test had not done. The postinstall issued a single `https.get` + `pipeline` for the 40 MB
+platform tarball. When the socket dropped mid-transfer — the very first public attempt died with
+`read ECONNRESET` — the whole download was discarded, the install printed "download it manually", and
+`museai-acp --version` answered *"native binary is missing"*. On an unreliable link that is not an edge
+case; it is the common case, and it made the npm channel unusable for exactly the people a
+one-command install is meant to serve.
+
+The downloader now retries with backoff **and resumes**: each retry asks for the remaining bytes with a
+`Range` header and appends, so 30 MB of progress is not thrown away because the last 10 MB failed. If a
+host answers a ranged request with `200` instead of `206` the file is truncated and restarted rather
+than spliced into a corrupt archive. The partial file is named per-asset, so a resume can never stitch
+two different versions together.
+
+Verified by serving a fake tarball from a local server that drops the connection after 3 MB **twice**,
+then honours the range: three requests, two `Range` headers (`bytes=3122940-`, `bytes=6229820-`), and a
+final file byte-identical to the source. Then the real thing: `npm install -g museai-acp` from
+registry.npmjs.org, postinstall downloading from the GitHub Release, `--version` reporting `0.1.5`, and
+`--selftest` exiting 0.
 
 ### Added in v0.1.4 — npm distribution, no Python required
 
@@ -235,8 +260,9 @@ is ASCII.
   does not need editing for every release.
 
 If you already installed v0.1.0 and ran `print-codeg-config`, that config would not have registered —
-use v0.1.4. The ACP server, transport, pool, parser, tools and security layers are unchanged since
-v0.1.0; what changed is the CLI: the config generator (v0.1.1), login (v0.1.2), proxy support (v0.1.3) and the npm distribution (v0.1.4).
+use v0.1.5. The ACP server, transport, pool, parser, tools and security layers are unchanged since
+v0.1.0; what changed is the CLI and the packaging: the config generator (v0.1.1), login (v0.1.2), proxy
+support (v0.1.3), the npm distribution (v0.1.4) and a resumable binary download (v0.1.5).
 
 ## Known limitations
 
