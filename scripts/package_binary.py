@@ -1,8 +1,8 @@
 """Package a built binary into the tarball shape the npm postinstall expects.
 
 The npm package downloads `museai-acp-<version>-<platform>.tar.gz` from the GitHub
-Release. Inside, the executable sits at the archive root, because the installer
-unpacks with `--strip-components=1` into `lib/bin/`.
+Release. Inside, the archive is flat: the executable and its `_internal/` support
+directory sit at the root, and the installer unpacks it as-is into `lib/bin/`.
 
     python scripts/package_binary.py --platform linux-x86_64
 """

@@ -92,44 +92,53 @@ def build(*, onefile: bool, console: bool = True) -> Path:
     if result.returncode != 0:
         raise SystemExit(f"PyInstaller failed with {result.returncode}")
 
-    exe = DIST / (f"{NAME}.exe" if sys.platform == "win32" else NAME)
-    if not exe.exists():
-        # onefile puts it in DIST/ directly; onedir in DIST/<name>/
-        candidate = DIST / NAME / (f"{NAME}.exe" if sys.platform == "win32" else NAME)
-        if candidate.exists():
-            exe = candidate
-    if not exe.exists():
-        raise SystemExit(f"built, but {exe} is missing")
-    return exe
+    # onefile puts the executable in DIST/ directly; onedir puts it in DIST/<name>/.
+    # `is_file()` rather than `exists()` is essential: with --onedir on POSIX the
+    # bare `DIST/NAME` *is* the output directory, so an existence check matched it,
+    # skipped the nested lookup, and then handed a directory to subprocess.run --
+    # which fails with PermissionError and looks nothing like the real problem.
+    # Windows only escaped this because its exe is `NAME.exe`, which is never a dir.
+    suffix = ".exe" if sys.platform == "win32" else ""
+    for candidate in (DIST / f"{NAME}{suffix}", DIST / NAME / f"{NAME}{suffix}"):
+        if candidate.is_file():
+            return candidate
+    raise SystemExit(f"built, but no executable found in {DIST} or {DIST / NAME}")
 
 
 def smoke(exe: Path) -> bool:
     """The binary must answer --version and survive --selftest."""
     print(f"\nsmoke testing {exe} ({exe.stat().st_size / 1e6:.1f} MB)")
 
-    # PyInstaller does not always set the executable bit on POSIX, and CI runners
-    # are stricter than a local shell; without this the smoke test fails with
+    # PyInstaller does not always set the executable bit on POSIX, and a CI runner
+    # is stricter than a local shell; without this the smoke test fails with
     # PermissionError rather than anything to do with the build.
     if os.name == "posix":
         try:
             exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            print(f"  chmod +x ok (mode now {oct(exe.stat().st_mode)[-3:]})")
         except OSError as exc:
             print(f"  could not chmod +x: {exc}")
 
     version = subprocess.run([str(exe), "--version"], capture_output=True, text=True,
                              timeout=180, check=False)
-    print(f"  --version -> {version.returncode}: {version.stdout.strip() or version.stderr.strip()[:200]}")
+    print(f"  --version -> {version.returncode}: "
+          f"{version.stdout.strip() or version.stderr.strip()[:400]}")
     if version.returncode != 0:
         return False
 
     selftest = subprocess.run([str(exe), "--selftest"], capture_output=True, text=True,
                               timeout=300, check=False)
     ok = selftest.returncode == 0
-    tail = (selftest.stdout or selftest.stderr).strip().splitlines()
+    output = (selftest.stdout or "") + (selftest.stderr or "")
+    tail = output.strip().splitlines()
     print(f"  --selftest -> {selftest.returncode}: {tail[-1] if tail else '(no output)'}")
     if not ok:
-        for line in tail[-12:]:
+        # Print the whole thing, not just the tail: on a remote runner this log is
+        # the only way to see why, and truncating it cost a full round trip.
+        print("  --- full selftest output ---")
+        for line in tail:
             print(f"    {line}")
+        print("  --- end ---")
     return ok
 
 
