@@ -7,8 +7,10 @@ frames on stdout, camelCase ACP fields, and no stray logging on stdout.
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -63,6 +65,7 @@ def test_initialize_negotiates_v1(client_factory):
     assert result["agentInfo"]["name"] == "museai-acp"
     assert result["agentInfo"]["version"]
     assert result["agentCapabilities"]["loadSession"] is False
+    assert "close" in result["agentCapabilities"]["sessionCapabilities"]
 
 
 def test_stdout_is_pure_jsonrpc(client_factory, workdir):
@@ -171,6 +174,7 @@ def test_prompt_streams_text_and_runs_tools(client_factory, workdir):
     assert kinds.count("agent_message_chunk") >= 3
     # Three tools: list, edit, run.
     assert kinds.count("tool_call") == 3
+    assert kinds.index("agent_message_chunk") < kinds.index("tool_call")
     assert kinds.count("tool_call_update") >= 3
 
     # The file really landed on disk.
@@ -467,3 +471,248 @@ def test_multiple_sessions_are_independent(client_factory, workdir):
     assert "error" not in response
     text = collect_text(client.drain_notifications(timeout=1.5))
     assert "local_coding" in text
+
+
+def test_invalid_approval_returns_invalid_params(client_factory, workdir):
+    client = client_factory()
+    client.initialize()
+    sid = client.new_session(str(workdir))["result"]["sessionId"]
+    response = client.request("session/set_config_option", {
+        "sessionId": sid, "configId": "approval_mode", "value": "bogus",
+    })
+    assert response["error"]["code"] == -32602
+
+
+@pytest.fixture
+def agent_setup(tmp_path):
+    from museai_acp.acp_server import MuseAIAgent, Session
+    from museai_acp.config import Config
+    from museai_acp.transport import ReplyChunk, SendResult
+
+    class Upstream:
+        name = "stub"
+
+        def __init__(self):
+            self.sent = []
+            self.deleted = []
+            self.drafts = ["ok"]
+            self.final = "ok"
+            self.rewritten = False
+
+        async def create_thread(self, title):
+            return "thread-1"
+
+        async def close_thread(self, tid):
+            self.deleted.append(tid)
+            await asyncio.sleep(0)
+            return True
+
+        async def send(self, tid, text, *, on_chunk, cancel):
+            self.sent.append(text)
+            for draft in self.drafts:
+                on_chunk(ReplyChunk(draft))
+            return SendResult(self.final, tid, rewritten=self.rewritten)
+
+    class Client:
+        def __init__(self):
+            self.updates = []
+            self.permission_requests = []
+
+        async def session_update(self, **kwargs):
+            await asyncio.sleep(0)
+            self.updates.append(kwargs["update"])
+
+        async def request_permission(self, **kwargs):
+            self.permission_requests.append(kwargs)
+            return SimpleNamespace(outcome=SimpleNamespace(
+                outcome="selected", option_id="allow_always"))
+
+    config = Config(tmp_path / "cookies", tmp_path / "tokens", tmp_path / "config")
+    upstream = Upstream()
+    agent = MuseAIAgent(config, upstream)
+    client = Client()
+    agent.on_connect(client)
+    session = Session("session-1", str(tmp_path), "thread-1")
+    agent._sessions[session.session_id] = session
+    return agent, session, upstream, client
+
+
+@pytest.mark.asyncio
+async def test_aclose_without_pool_deletes_active_thread(agent_setup):
+    agent, _, upstream, _ = agent_setup
+    await agent.aclose()
+    assert upstream.deleted == ["thread-1"]
+
+
+@pytest.mark.asyncio
+async def test_close_then_shutdown_finishes_cleanup(agent_setup):
+    agent, session, upstream, _ = agent_setup
+    await agent.close_session(session.session_id)
+    await agent.aclose()
+    assert upstream.deleted == ["thread-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial", ["local_coding", "cloud_muse"])
+async def test_modes_and_approval_are_sent_upstream(agent_setup, initial):
+    agent, session, upstream, _ = agent_setup
+    session.mode = initial
+    await agent._send_upstream(session, "first", session.cancel)
+    targets = ["cloud_muse", "local_coding"] if initial == "local_coding" else ["local_coding"]
+    for target in targets:
+        await agent.set_session_mode(session.session_id, target)
+        await agent._send_upstream(session, "next", session.cancel)
+        sent = upstream.sent[-1]
+        assert "[System update]" in sent and target in sent
+        if initial == "cloud_muse":
+            assert '<muse_tool' in sent and "Working directory" in sent
+        elif target == "local_coding":
+            assert "## Session context" not in sent
+    await agent.set_config_option("approval_mode", session.session_id, "read_only")
+    await agent._send_upstream(session, "inspect", session.cancel)
+    assert "[System update]" in upstream.sent[-1]
+    assert "Current approval policy: READ_ONLY" in upstream.sent[-1]
+
+
+@pytest.mark.asyncio
+async def test_shell_always_permission_is_scoped_to_command_head(agent_setup):
+    from museai_acp.parser import ToolCall
+
+    agent, session, _, client = agent_setup
+    for command, expected_requests in [("python a.py", 1), ("python b.py", 1), ("rm a.py", 2)]:
+        assert (await agent._gate(session, ToolCall("run_shell", {"command": command}, ""),
+                                  "call", "execute"))[0]
+        assert len(client.permission_requests) == expected_requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["cat ../secret.txt", "env"])
+async def test_unsafe_reads_require_permission(agent_setup, command):
+    from museai_acp.parser import ToolCall
+
+    agent, session, _, client = agent_setup
+    await agent._gate(session, ToolCall("run_shell", {"command": command}, ""), "call", "execute")
+    assert client.permission_requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["read_file", "list_files", "edit_file"])
+async def test_trusted_tools_cannot_escape_workspace(agent_setup, tool):
+    from museai_acp.parser import ToolCall
+
+    agent, session, _, client = agent_setup
+    session.trusted.add(tool)
+    allowed, _ = await agent._gate(session, ToolCall(tool, {"path": "../secret.txt"}, ""),
+                                  "call", "read")
+    assert not allowed
+    assert not client.permission_requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drafts", [["draft"], []])
+async def test_rewritten_reply_recovers_calls_without_repeating_text(agent_setup, drafts):
+    agent, session, upstream, client = agent_setup
+    upstream.drafts = drafts
+    upstream.final = 'Final<muse_tool name="read_file">{"path":"a.py"}</muse_tool>'
+    upstream.rewritten = True
+    _, calls, visible = await agent._send_upstream(session, "read", session.cancel, parse_tools=True)
+    assert len(calls) == 1 and calls[0].name == "read_file"
+    expected = "draft" if drafts else "Final"
+    assert visible == expected
+    assert "".join(u.content.text for u in client.updates) == expected
+
+
+@pytest.mark.asyncio
+async def test_stream_chunks_are_drained_before_return(agent_setup):
+    agent, session, upstream, client = agent_setup
+    upstream.drafts = ["one", "two", "three"]
+    await agent._send_upstream(session, "read", session.cancel, parse_tools=True)
+    assert [u.content.text for u in client.updates] == ["one", "two", "three"]
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drafts, expected", [([], "final"), (["draft"], "draft")])
+async def test_cloud_rewrite_only_fills_missing_stream(agent_setup, drafts, expected):
+    agent, session, upstream, client = agent_setup
+    upstream.drafts = drafts
+    upstream.final = "final"
+    upstream.rewritten = True
+    await agent._send_upstream(session, "hello", session.cancel)
+    assert "".join(u.content.text for u in client.updates) == expected
+
+
+@pytest.mark.asyncio
+async def test_pool_shutdown_retries_failed_deletes_without_duplicates(agent_setup):
+    from museai_acp.thread_pool import WarmThreadPool
+
+    agent, session, upstream, _ = agent_setup
+    pool = WarmThreadPool(upstream, agent._config)
+    agent._pool = pool
+    pool.register_external(session.thread_id)
+    pool.register_external("thread-2")
+    agent._owned_threads.update([session.thread_id, "thread-2"])
+    original_close = upstream.close_thread
+
+    async def fail_once(tid):
+        if tid == "thread-1" and tid not in upstream.deleted:
+            upstream.deleted.append(tid)
+            return False
+        return await original_close(tid)
+
+    upstream.close_thread = fail_once
+    await agent.aclose()
+    assert upstream.deleted.count("thread-1") == 2
+    assert upstream.deleted.count("thread-2") == 1
+    assert not agent._owned_threads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_cancelled", [False, True])
+async def test_tool_dispatch_receives_live_cancellation(agent_setup, monkeypatch, already_cancelled):
+    from museai_acp import acp_server
+    from museai_acp.parser import ToolCall
+    from museai_acp.security import ApprovalMode
+    from museai_acp.tools import ToolResult
+
+    agent, session, _, _ = agent_setup
+    session.approval = ApprovalMode.AUTO
+    started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def dispatch(cwd, name, arguments, *, config, cancel_event):
+        loop.call_soon_threadsafe(started.set)
+        assert cancel_event.wait(2), "cancellation never reached the worker"
+        return ToolResult(ok=False, output="cancelled")
+
+    monkeypatch.setattr(acp_server, "dispatch_tool", dispatch)
+    if already_cancelled:
+        session.cancel.set()
+    task = asyncio.create_task(agent._execute_one(
+        session, ToolCall("run_shell", {"command": "python a.py"}, "")))
+    await asyncio.wait_for(started.wait(), 2)
+    session.cancel.set()
+    assert "cancelled" in await asyncio.wait_for(task, 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [None, "bogus", ""])
+async def test_invalid_approval_keeps_previous_policy(agent_setup, value):
+    from acp import RequestError
+
+    from museai_acp.security import ApprovalMode
+
+    agent, session, _, _ = agent_setup
+    with pytest.raises(RequestError):
+        await agent.set_config_option("approval_mode", session.session_id, value)
+    assert session.approval is ApprovalMode.ASK
+
+
+@pytest.mark.asyncio
+async def test_short_colon_reply_explains_missing_tool_call(agent_setup):
+    agent, session, upstream, client = agent_setup
+    upstream.drafts = ["I will inspect:"]
+    upstream.final = "I will inspect:"
+    await agent._run_local_turn(session, "inspect", session.cancel)
+    text = "".join(u.content.text for u in client.updates)
+    assert "send 'continue' to retry" in text

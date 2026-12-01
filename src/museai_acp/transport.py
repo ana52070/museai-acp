@@ -19,6 +19,7 @@ Error discipline (a single personal account is at stake):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from collections.abc import Callable
@@ -54,7 +55,7 @@ class AuthRequired(UpstreamError):
     def __init__(self, message: str, *, hint: str = "") -> None:
         super().__init__(message)
         self.hint = hint or (
-            "Run `museai-acp login` (which wraps `muse-cli auth export`) and retry."
+            "Run `museai-acp login` and retry."
         )
 
 
@@ -86,6 +87,7 @@ class SendResult:
     thread_id: str
     partial: bool = False
     resources: list[str] | None = None
+    rewritten: bool = False
 
 
 @dataclass(slots=True)
@@ -128,6 +130,9 @@ class Upstream(Protocol):
     async def close_thread(self, thread_id: str) -> bool:
         """Archive/delete a thread this adapter created. Returns success."""
 
+    async def list_scratch_threads(self) -> list[dict[str, Any]]:
+        """列出本适配器创建的临时会话。"""
+
     async def status(self) -> TransportStatus:
         """Report auth state without leaking credentials."""
 
@@ -148,9 +153,7 @@ class MuseCliTransport:
     def __init__(self, config: Config) -> None:
         self._config = config
         self._gateway: Any = None
-        # One logical upstream request at a time: a personal account must never
-        # look like a scraper, and the Noise transport misroutes concurrent
-        # logical users.
+        # 仅串行化网关交互；回复轮询的等待不占用连接锁。
         self._request_lock = asyncio.Lock()
         self._last_request_at = 0.0
         self._closed = False
@@ -180,7 +183,7 @@ class MuseCliTransport:
     # -- connection ---------------------------------------------------------
 
     async def start(self) -> None:
-        await self._connect()
+        await self._rpc(lambda _gateway: None, throttle=False)
 
     async def _connect(self) -> Any:
         if self._gateway is not None:
@@ -190,12 +193,11 @@ class MuseCliTransport:
         if state == "missing":
             raise AuthRequired(
                 f"no muse.ai credentials at {self._config.cookies_file}. "
-                "Log in at https://muse.ai/, then run `muse-cli auth export` "
-                "(or `museai-acp login`).",
+                "Run `museai-acp login`.",
             )
         if state == "empty":
             raise AuthRequired(
-                f"{self._config.cookies_file} is empty. Re-run `muse-cli auth export`.",
+                f"{self._config.cookies_file} is empty. Re-run `museai-acp login`.",
             )
 
         gateway = await self._run_blocking(self._connect_blocking)
@@ -221,7 +223,58 @@ class MuseCliTransport:
     async def _run_blocking(self, fn: Callable[[], Any]) -> Any:
         """Run a blocking upstream call off the event loop."""
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, fn)
+        future = loop.run_in_executor(None, fn)
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            # 线程中的网关操作无法取消，必须等它结束才能释放请求锁。
+            while not future.done():
+                try:
+                    await asyncio.shield(future)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:  # noqa: BLE001
+                    break
+            with contextlib.suppress(Exception):
+                future.result()
+            raise
+
+    async def _rpc(self, fn: Callable[[Any], Any], *, throttle: bool = True,
+                   allow_reconnect: bool = True) -> Any:
+        """串行执行一次网关交互，断线时最多重新连接并重试一次。"""
+        async with self._request_lock:
+            if self._closed:
+                raise UpstreamError("transport is closed")
+            for attempt in range(2):
+                try:
+                    if throttle:
+                        await self._throttle()
+                    gateway = await self._connect()
+                    return await self._run_blocking(lambda current=gateway: fn(current))
+                except Exception as exc:
+                    translated = _translate_exception(exc)
+                    if isinstance(translated, AuthRequired):
+                        if translated is exc:
+                            raise
+                        raise translated from exc
+                    disconnected = _is_disconnected(exc, self._gateway)
+                    if disconnected:
+                        await self._drop_gateway()
+                    if not disconnected or not allow_reconnect or attempt:
+                        if translated is exc:
+                            raise
+                        raise translated from exc
+                    log.debug("gateway disconnected; reconnecting and retrying once: %s", exc)
+        raise AssertionError("unreachable")
+
+    async def _drop_gateway(self) -> None:
+        """调用方持有请求锁时清空并关闭网关。"""
+        gateway, self._gateway = self._gateway, None
+        if gateway is not None:
+            try:
+                await self._run_blocking(gateway.close)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("failed to close gateway: %s", exc)
 
     # -- throttling ---------------------------------------------------------
 
@@ -237,10 +290,7 @@ class MuseCliTransport:
     # -- threads ------------------------------------------------------------
 
     async def create_thread(self, title: str) -> str:
-        async with self._request_lock:
-            await self._throttle()
-            gateway = await self._connect()
-            return await self._run_blocking(lambda: self._create_thread_blocking(gateway, title))
+        return await self._rpc(lambda gateway: self._create_thread_blocking(gateway, title))
 
     def _create_thread_blocking(self, gateway: Any, title: str) -> str:
         muse_cli_cli, _ = self._ensure_imported()
@@ -270,14 +320,7 @@ class MuseCliTransport:
             if delay:
                 await asyncio.sleep(delay)
             try:
-                async with self._request_lock:
-                    await self._throttle()
-                    gateway = self._gateway
-                    if gateway is None:
-                        return False
-                    await self._run_blocking(
-                        lambda gw=gateway: self._close_thread_blocking(gw, thread_id)
-                    )
+                await self._rpc(lambda gateway: self._close_thread_blocking(gateway, thread_id))
                 return True
             except Exception as exc:  # noqa: BLE001 - cleanup must never raise
                 if _is_busy(exc) and attempt < len(delays):
@@ -301,18 +344,13 @@ class MuseCliTransport:
     async def send(self, thread_id: str, text: str,
                    on_chunk: Callable[[ReplyChunk], None] | None = None,
                    cancel: asyncio.Event | None = None) -> SendResult:
-        async with self._request_lock:
-            await self._throttle()
-            gateway = await self._connect()
-            baseline = await self._run_blocking(
-                lambda: self._baseline_blocking(gateway, thread_id)
-            )
-            await self._run_blocking(
-                lambda: self._dispatch_blocking(gateway, thread_id, text)
-            )
-            return await self._poll_reply(
-                gateway, thread_id, baseline, on_chunk=on_chunk, cancel=cancel
-            )
+        baseline = await self._rpc(
+            lambda gateway: self._baseline_blocking(gateway, thread_id), throttle=False,
+        )
+        await self._rpc(lambda gateway: self._dispatch_blocking(gateway, thread_id, text))
+        return await self._poll_reply(
+            self._gateway, thread_id, baseline, on_chunk=on_chunk, cancel=cancel,
+        )
 
     def _baseline_blocking(self, gateway: Any, thread_id: str) -> int:
         """Highest seq before we send, so we only look at the new reply."""
@@ -350,53 +388,45 @@ class MuseCliTransport:
     async def _poll_reply(self, gateway: Any, thread_id: str, baseline: int, *,
                           on_chunk: Callable[[ReplyChunk], None] | None,
                           cancel: asyncio.Event | None) -> SendResult:
+        del gateway  # 每次 RPC 使用当前网关，允许轮询中重连。
         deadline = time.monotonic() + self._config.reply_poll_timeout_sec
         first_deadline = time.monotonic() + self._config.first_token_timeout_sec
+        emitted_text = ""
         last_text = ""
         saw_any = False
-        transient_failures = 0
 
         while time.monotonic() < deadline:
             if cancel is not None and cancel.is_set():
                 raise Cancelled("prompt cancelled while waiting for the muse.ai reply")
 
-            try:
-                events = await self._run_blocking(
-                    lambda: self._history_blocking(gateway, thread_id)
-                )
-            except AuthRequired:
-                raise
-            except UpstreamError as exc:
-                # One retry for a hiccup; more than that is not worth quota risk.
-                transient_failures += 1
-                if transient_failures > 1:
-                    raise
-                log.debug("transient history poll failure (%s); retrying once", exc)
-                await asyncio.sleep(min(2.0, self._config.reply_poll_interval_sec * 2))
-                continue
-            transient_failures = 0
-
+            events = await self._rpc(
+                lambda current: self._history_blocking(current, thread_id), throttle=False,
+            )
             final_text, draft_text = _pick_reply(events, baseline)
 
-            if draft_text and draft_text != last_text and final_text is None:
+            if draft_text and final_text is None:
                 saw_any = True
-                delta = draft_text[len(last_text) :] if draft_text.startswith(last_text) else ""
                 last_text = draft_text
-                if on_chunk is not None:
-                    if delta:
+                if draft_text.startswith(emitted_text):
+                    delta = draft_text[len(emitted_text):]
+                    if delta and on_chunk is not None:
                         on_chunk(ReplyChunk(delta, final=False))
-                    else:
-                        # The model rewrote earlier text; let the client resync.
-                        on_chunk(ReplyChunk(draft_text, final=False))
+                        emitted_text = draft_text
+                else:
+                    log.debug("session %s draft prefix rewritten; skipping delta chunk", thread_id)
 
             if final_text is not None:
-                saw_any = True
-                if on_chunk is not None:
-                    # Emit any text not already streamed as one final chunk.
-                    remainder = final_text[len(last_text) :] if final_text.startswith(last_text) else final_text
+                rewritten = not final_text.startswith(emitted_text)
+                if rewritten:
+                    log.warning(
+                        "session %s final reply diverged from streamed draft; "
+                        "suppressing duplicate append", thread_id,
+                    )
+                elif on_chunk is not None:
+                    remainder = final_text[len(emitted_text):]
                     if remainder:
                         on_chunk(ReplyChunk(remainder, final=True))
-                return SendResult(text=final_text, thread_id=thread_id)
+                return SendResult(text=final_text, thread_id=thread_id, rewritten=rewritten)
 
             if not saw_any and time.monotonic() > first_deadline:
                 raise UpstreamError(
@@ -433,11 +463,7 @@ class MuseCliTransport:
         if state != "present":
             return TransportStatus(authenticated=False, detail=f"credentials {state}")
         try:
-            async with self._request_lock:
-                gateway = await self._connect()
-                info = await self._run_blocking(
-                    lambda: self._status_blocking(gateway)
-                )
+            info = await self._rpc(self._status_blocking)
             return TransportStatus(
                 authenticated=True,
                 detail="muse.ai gateway reachable",
@@ -459,24 +485,83 @@ class MuseCliTransport:
             "identity": _short_identity(identity),
         }
 
+    async def list_scratch_threads(self) -> list[dict[str, Any]]:
+        """严格过滤临时侧会话，并统一标识和时间戳类型。"""
+        payload = await self._rpc(lambda gateway: gateway.call_json("sessions.list"))
+        result = []
+        for item in payload.get("sessions", []):
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "")
+            sid = item.get("session_id")
+            if sid is None or sid == "":
+                sid = item.get("id")
+            if (item.get("is_thread") is not True or item.get("is_primary") is True
+                    or not title.startswith("museai-acp ") or sid is None or sid == ""):
+                continue
+            result.append({
+                "session_id": str(sid), "title": title,
+                "created_at_ms": _int_or_none(item.get("created_at_ms")),
+                "updated_at_ms": _int_or_none(item.get("updated_at_ms")),
+                "status": str(item["status"]) if item.get("status") is not None else None,
+            })
+        return result
+
     # -- teardown -----------------------------------------------------------
 
     async def aclose(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        gateway, self._gateway = self._gateway, None
-        if gateway is None:
-            return
-        try:
-            await self._run_blocking(gateway.close)
-        except Exception as exc:  # noqa: BLE001
-            log.debug("gateway close raised: %s", exc)
+        async with self._request_lock:
+            if self._closed:
+                return
+            self._closed = True
+            await self._drop_gateway()
 
 
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
+
+
+def _int_or_none(value: Any) -> int | None:
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _is_disconnected(exc: BaseException, gateway: Any = None) -> bool:
+    """沿转换异常链识别断线，排除超时、认证错误与 4xx 拒绝。"""
+    chain = []
+    seen = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        chain.append(current)
+        current = current.__cause__ or current.__context__
+    for error in chain:
+        status = getattr(error, "status", None)
+        if isinstance(error, AuthRequired) or (
+            isinstance(status, int) and 400 <= status < 500
+        ):
+            return False
+    if gateway is not None and (
+        getattr(gateway, "closed", None) is True
+        or getattr(gateway, "_closed", None) is True
+        or getattr(getattr(gateway, "ws", None), "closed", None) is True
+    ):
+        return True
+    if any(isinstance(error, TimeoutError) or "timeout" in type(error).__name__.lower()
+           for error in chain):
+        return False
+    return any(
+        isinstance(error, (OSError, EOFError, ConnectionError))
+        or "websocket" in type(error).__name__.lower()
+        or any(word in str(error).lower() for word in (
+            "websocket", "socket closed", "connection closed", "connection reset",
+            "connection lost", "disconnected", "gateway is closed", "gateway closed", "stream reset",
+        ))
+        for error in chain
+    )
 
 
 def _pick_reply(events: list[dict], baseline: int) -> tuple[str | None, str]:

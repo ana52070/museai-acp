@@ -253,7 +253,8 @@ def _check_command_policy(report: Report) -> None:
     """Whitelisted reads pass; compound or mutating commands do not."""
     allowed = ["git status", "ls -la", "python --version", "cat README.md"]
     blocked = ["rm -rf /", "git push", "ls | grep x", "cat a > b", "echo $(whoami)",
-               "find . -delete", "curl http://example.com"]
+               "find . -delete", "curl http://example.com", "env", "printenv",
+               "cat ../escape.txt"]
 
     bad_allowed = [cmd for cmd in allowed if not classify_command(cmd).allowed]
     bad_blocked = [cmd for cmd in blocked if classify_command(cmd).allowed]

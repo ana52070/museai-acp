@@ -16,7 +16,8 @@ import contextlib
 import difflib
 import os
 import subprocess
-import sys
+import tempfile
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -305,11 +306,19 @@ def edit_file(cwd: str, path: str, old_text: str = "", new_text: str = "",
     if not diff:
         return ToolResult(True, f"{path} already matches the requested content; no change")
 
+    tmp = None
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(new_content, encoding="utf-8", newline="")
+        fd, tmp = tempfile.mkstemp(prefix=".edit-", dir=str(target.parent))
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+            stream.write(new_content)
+        os.replace(tmp, target)
     except OSError as exc:
         return ToolResult(False, f"cannot write {path}: {exc}", diff=diff)
+    finally:
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
 
     action = "created" if not exists else "updated"
     return ToolResult(
@@ -344,7 +353,8 @@ class ShellOutcome:
 
 
 def run_shell(cwd: str, command: str, timeout_sec: int | None = None, *,
-              config: Config | None = None) -> ToolResult:
+              config: Config | None = None,
+              cancel_event: threading.Event | None = None) -> ToolResult:
     """Run a shell command inside the workspace with a hard timeout.
 
     stdout and stderr are combined and truncated head+tail so a runaway command
@@ -385,18 +395,46 @@ def run_shell(cwd: str, command: str, timeout_sec: int | None = None, *,
         return ToolResult(False, f"could not start command: {exc}")
 
     timed_out = False
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _kill_tree(proc)
+    cancelled = False
+    outputs: list[list[str]] = [[], []]
+
+    def read_stream(stream, chunks):
         try:
-            stdout, stderr = proc.communicate(timeout=5)
-        except (subprocess.TimeoutExpired, OSError):
-            stdout, stderr = "", ""
+            while chunk := stream.read(4096):
+                chunks.append(chunk)
+        except (OSError, ValueError):
+            pass
+        finally:
+            stream.close()
+
+    readers = [threading.Thread(target=read_stream, args=(stream, chunks), daemon=True)
+               for stream, chunks in zip((proc.stdout, proc.stderr), outputs, strict=True)]
+    for reader in readers:
+        reader.start()
+    deadline = started + timeout
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                _kill_tree(proc)
+                break
+            if proc.poll() is not None:
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                _kill_tree(proc)
+                break
+            time.sleep(0.05)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=0.5)
     except (KeyboardInterrupt, OSError):
         _kill_tree(proc)
         return ToolResult(False, "command was interrupted")
+    finally:
+        for reader in readers:
+            reader.join(timeout=0.5)
+
+    stdout, stderr = ("".join(chunks) for chunks in outputs)
 
     duration = time.monotonic() - started
     code = proc.returncode
@@ -406,11 +444,19 @@ def run_shell(cwd: str, command: str, timeout_sec: int | None = None, *,
         parts.append(stdout.rstrip())
     if stderr.strip():
         parts.append(("[stderr]\n" if parts else "") + stderr.rstrip())
-    if not parts:
+    if not parts and not cancelled:
         parts.append("(no output)")
 
     body = "\n".join(parts)
     body = truncate_middle(body, output_limit)
+
+    if cancelled:
+        return ToolResult(
+            False,
+            f"command was cancelled.\n{body}" if body else "command was cancelled",
+            meta={"cancelled": True, "duration": duration,
+                  "command": command, "exit_code": code},
+        )
 
     if timed_out:
         return ToolResult(
@@ -475,12 +521,9 @@ TOOL_NAMES = ("list_files", "read_file", "edit_file", "run_shell")
 MUTATING_TOOLS = frozenset({"edit_file", "run_shell"})
 
 
-def default_shell() -> str:
-    return "powershell" if sys.platform == "win32" else "bash"
-
-
 def dispatch_tool(cwd: str, name: str, arguments: dict, *,
-                  config: Config | None = None) -> ToolResult:
+                  config: Config | None = None,
+                  cancel_event: threading.Event | None = None) -> ToolResult:
     """Validate and run one tool call. Never raises."""
     if name not in TOOL_NAMES:
         return ToolResult(
@@ -520,6 +563,7 @@ def dispatch_tool(cwd: str, name: str, arguments: dict, *,
             str(arguments.get("command") or ""),
             arguments.get("timeout_sec"),
             config=config,
+            cancel_event=cancel_event,
         )
     except (TypeError, ValueError) as exc:
         return ToolResult(

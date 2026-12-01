@@ -113,13 +113,24 @@ npx museai-acp --version                    # 不安装直接试
 npm install -g museai-acp                   # 或装上
 ```
 
-覆盖 Windows x64/arm64、macOS x64/arm64、Linux x64/arm64。安装脚本从 GitHub Release 拉一个
-约 23 MB 的 tarball，解压前会校验字节数。
+CI 当前提供以下四个平台的预构建产物：
+
+| 平台 | Release 标识 |
+| :--- | :--- |
+| Windows x64 | `windows-x86_64` |
+| macOS Intel | `darwin-x86_64` |
+| macOS Apple Silicon | `darwin-aarch64` |
+| Linux x64 | `linux-x86_64` |
+
+Windows ARM64（`windows-aarch64`）与 Linux ARM64（`linux-aarch64`）目前没有 CI 预编译产物，
+可自行从源码构建，或使用下方 Python/`uv` 安装方式。
+安装脚本下载约 23 MB 的 tarball，校验字节数；当 Release 附带 `.sha256` sidecar 文件时，
+还会校验 SHA-256。进程锁将并发下载与安装串行化，避免竞争。
 
 想用 Python 那套（或从源码跑）也仍然可以：
 
 ```bash
-uv tool install museai-acp
+uv tool install git+https://github.com/ana52070/museai-acp@v0.1.7
 ```
 
 需要 **Python 3.11+** 与 [`uv`](https://docs.astral.sh/uv/)。两种方式下
@@ -146,7 +157,7 @@ npm 安装脚本遵守 `npm_config_https_proxy` / `HTTPS_PROXY`；`MUSEAI_ACP_RE
 镜像而不是 GitHub：
 
 ```bash
-MUSEAI_ACP_RELEASE_BASE=https://my-mirror.example/museai-acp/v0.1.6 npm install -g museai-acp
+MUSEAI_ACP_RELEASE_BASE=https://my-mirror.example/museai-acp/v0.1.7 npm install -g museai-acp
 ```
 
 下载支持断点续传：40 MB 的包在不稳定网络上会用 `Range` 请求重试接着下，而不是每次从零开始；解包前
@@ -207,6 +218,18 @@ pbpaste | museai-acp login          # macOS
 > 对一个被聊天客户端拉起来的适配器来说，这不是对的形状。粘贴一个 cookie 不需要任何浏览器自动化，
 > 而且校验用的是同一批接口 —— 既更简单，也更可靠。
 
+### CLI 命令
+
+| 命令 | 作用 |
+| :--- | :--- |
+| `museai-acp login` | 校验并保存会话 cookie。 |
+| `museai-acp whoami` / `museai-acp logout` | 检查或删除已保存的登录。 |
+| `museai-acp cleanup` | 清理账号中残留的 `museai-acp` 临时对话，默认只清理超过 600 秒的孤儿会话。 |
+| `museai-acp cleanup --dry-run` | 预览将被清理的临时对话。 |
+| `museai-acp cleanup --all` | 清理全部匹配的临时对话，不受存活时间限制。 |
+| `museai-acp print-codeg-config --npx` | 生成 npm 形式的 Codeg 配置。 |
+| `museai-acp --selftest` / `museai-acp --mock` | 执行自检或启动离线 mock 适配器。 |
+
 ### 自检
 
 ```bash
@@ -246,10 +269,10 @@ museai-acp print-codeg-config --mock    # 无账号版本（两种形式都可�
 {
   "id": "museai-acp",
   "name": "museai-acp (muse.ai)",
-  "version": "0.1.5",
+  "version": "0.1.7",
   "distribution": {
     "npx": {
-      "package": "museai-acp@0.1.5",
+      "package": "museai-acp@0.1.7",
       "args": [],
       "env": {}
     }
@@ -257,7 +280,7 @@ museai-acp print-codeg-config --mock    # 无账号版本（两种形式都可�
 }
 ```
 
-这种形式不需要 Python，也不需要仓库：Codeg 会自己执行 `npm install -g museai-acp@0.1.5`，然后用装好的
+这种形式不需要 Python，也不需要仓库：Codeg 会自己执行 `npm install -g museai-acp@0.1.7`，然后用装好的
 启动器。版本号是刻意钉在 `package` 里的 —— 以后若发了不兼容版本，不会悄悄改变已有配置实际运行的东西；
 要升级请自己改这个版本号。
 
@@ -268,7 +291,7 @@ museai-acp print-codeg-config --mock    # 无账号版本（两种形式都可�
   "id": "museai-acp",
   "name": "museai-acp (muse.ai)",
   "description": "ACP adapter for Meta muse.ai personal agents. …",
-  "version": "0.1.5",
+  "version": "0.1.7",
   "distribution": {
     "uvx": {
       "package": "/path/to/your/museai-acp",
@@ -373,7 +396,7 @@ museai-acp print-codeg-config --mock    # 无账号版本（两种形式都可�
 ## 安全模型
 
 * **路径沙箱**：每个路径先 `os.path.realpath` 解析，必须位于会话 `cwd` 之内。`../` 穿越与指向外部的符号链接都会被拒绝 —— 校验发生在链接解析**之后**，所以链接无法用来逃逸。
-* **只读命令白名单**：`ls`、`cat`、`git status`、`python --version` 等在 `ask` 模式下自动放行。任何含 `|`、`;`、`&&`、`>`、`$()` 或反引号的命令**永不**自动放行，因此白名单首词无法被塞进复合命令里偷跑。
+* **只读命令白名单**：`cat`、`ls`、`dir`、`grep`、`find`、`git status`、`python --version` 等在 `ask` 模式下也必须先通过工作区路径校验，路径参数中的 `../`、绝对路径、`~` 和指向工作区外部的符号链接会被拒绝。`env` / `printenv` 在 `ask` 模式下需要人工审批，不再自动放行。任何含 `|`、`;`、`&&`、`>`、`$()` 或反引号的命令**永不**自动放行，因此白名单首词无法被塞进复合命令里偷跑。
 * **写前审批**：`edit_file` 会先算出 Unified Diff，作为 `session/request_permission` 的内容**先给用户看**，用户允许后才落盘。
 * **凭证零暴露**：任何 cookie / token 都不会被读进提示词、写进日志或发给客户端。`--selftest` 只报告凭证**是否存在**，绝不输出内容。
 * **破坏半径可控**：单轮工具调用有上限，shell 输出首尾截断，超时或取消时按进程树杀子进程。
@@ -407,8 +430,11 @@ uv run museai-acp --selftest
 uv run python scripts/e2e_codeg_browser.py   # 离线 E2E 回放，不需要账号
 ```
 
-当前状态：`ruff` 干净，**162** 个测试通过，`--selftest` 为 `ok: true`（10 通过 / 1 跳过，
-跳过的是需要凭据的真机登录检查），E2E 回放 **37/37**。详见 [`E2E_TEST_REPORT.md`](E2E_TEST_REPORT.md)。
+使用上方命令运行完整 pytest 套件、`--selftest` 和 `scripts/e2e_codeg_browser.py`，以实际输出检查当前代码。
+E2E 脚本执行离线 mock stdio 场景，并检查本机已有的 Codeg transcript；`--skip-stdio` 仅检查 transcript。
+只有首个 prompt 包含 `demo.py` 或显式传入 `--strict-demo` 时，才要求至少 3 个 chunk、3 次工具调用和 diff。
+无 prompt 的会话跳过；无 `turn_end` 且最后更新时间距今不足 60 秒的会话跳过，达到该阈值仍无结束记录则失败。
+历史记录见 [`E2E_TEST_REPORT.md`](E2E_TEST_REPORT.md)。
 
 目录结构：
 

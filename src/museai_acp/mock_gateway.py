@@ -20,9 +20,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 from .config import Config
 from .transport import Cancelled, ReplyChunk, SendResult, TransportStatus
@@ -48,6 +50,7 @@ class _Thread:
     turns: int = 0
     created_at: float = 0.0
     scripted: bool = False
+    updated_at: float = 0.0
     extra: dict[str, str] = field(default_factory=dict)
 
 
@@ -90,14 +93,22 @@ class MockUpstream:
     async def create_thread(self, title: str) -> str:
         async with self._lock:
             thread_id = f"mock-{uuid.uuid4().hex[:12]}"
-            import time
-
             self._threads[thread_id] = _Thread(
-                thread_id=thread_id, title=title, created_at=time.time()
+                thread_id=thread_id, title=title, created_at=time.time(), updated_at=time.time()
             )
             self.created_count += 1
             log.info("mock: created thread %s (%s)", thread_id, title)
             return thread_id
+
+    async def list_scratch_threads(self) -> list[dict[str, Any]]:
+        """返回仍存在的适配器临时线程及其时间戳。"""
+        async with self._lock:
+            return [{
+                "session_id": thread.thread_id, "title": thread.title,
+                "created_at_ms": int(thread.created_at * 1000) if thread.created_at else None,
+                "updated_at_ms": int(thread.updated_at * 1000) if thread.updated_at else None,
+                "status": "idle",
+            } for thread in self._threads.values() if thread.title.startswith("museai-acp ")]
 
     async def close_thread(self, thread_id: str) -> bool:
         async with self._lock:
@@ -119,6 +130,7 @@ class MockUpstream:
         if thread is None:
             raise Cancelled(f"mock thread {thread_id} does not exist")
         thread.turns += 1
+        thread.updated_at = time.time()
 
         reply = self._next_reply(thread, text)
         await self._emit(reply, on_chunk=on_chunk, cancel=cancel)

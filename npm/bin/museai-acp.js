@@ -82,7 +82,10 @@ function spawnBinary(bin) {
 
   child.on("error", (err) => fail(`failed to start ${bin}: ${err.message}`));
 
+  let terminationRequested = false;
+  let terminationTimer;
   child.on("exit", (code, signal) => {
+    clearTimeout(terminationTimer);
     if (signal) {
       // Mirror the signal convention so a client that kills us sees the same thing.
       process.kill(process.pid, signal);
@@ -94,7 +97,16 @@ function spawnBinary(bin) {
   // Pass termination through, so a client closing the session stops the agent.
   for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     process.on(sig, () => {
-      if (!child.killed) child.kill(sig);
+      if (terminationRequested || child.exitCode !== null || child.signalCode !== null) return;
+      terminationRequested = true;
+      if (process.platform === "win32") {
+        // Windows 的 kill 是硬终止；先让 stdin EOF 驱动 Python 完成 aclose。
+        terminationTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) child.kill();
+        }, 1500);
+      } else if (!child.killed) {
+        child.kill(sig);
+      }
     });
   }
 }

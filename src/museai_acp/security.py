@@ -53,7 +53,7 @@ _READ_ONLY_COMMANDS = frozenset(
         "ls", "dir", "pwd", "cd", "cat", "head", "tail", "wc", "stat", "file",
         "which", "where", "whoami", "hostname", "date", "echo", "tree",
         "grep", "rg", "find", "diff", "sort", "uniq", "cut", "tr", "basename",
-        "dirname", "realpath", "du", "df", "uname", "env", "printenv",
+        "dirname", "realpath", "du", "df", "uname",
         "type", "id", "groups", "nproc", "free", "uptime", "locale",
     }
 )
@@ -87,6 +87,11 @@ _READ_ONLY_PAIRS = frozenset(
 _FIND_FORBIDDEN = frozenset({"-delete", "-exec", "-execdir", "-ok", "-fprint", "-fls"})
 
 _SAFE_ARG_RE = re.compile(r"^[\w@%+=:,./\\~^\-\[\]{}*?!#]+$")
+
+_PATH_COMMANDS = frozenset({
+    "ls", "dir", "cat", "type", "head", "tail", "wc", "stat", "file", "tree",
+    "grep", "rg", "find", "diff", "sort", "uniq", "cut", "du", "realpath",
+})
 
 
 class ApprovalMode(StrEnum):
@@ -179,10 +184,12 @@ def _resolve_allow_missing(candidate: Path) -> Path:
 
 def has_shell_metacharacters(command: str) -> bool:
     """True when the command uses pipes, redirects, chaining, or substitution."""
-    return any(token in command for token in SHELL_METACHARACTERS)
+    return (any(token in command for token in SHELL_METACHARACTERS)
+            or "^" in command or re.search(r"%[^%\s]+%", command) is not None)
 
 
-def classify_command(command: str) -> CommandVerdict:
+def classify_command(command: str, *, cwd: str | Path | None = None,
+                     allow_outside: bool = False) -> CommandVerdict:
     """Decide whether a shell command is safe to run without asking the user."""
     if not command or not command.strip():
         return CommandVerdict(False, "empty command")
@@ -218,11 +225,34 @@ def classify_command(command: str) -> CommandVerdict:
             if token.lower() in _FIND_FORBIDDEN:
                 return CommandVerdict(False, f"'find' with {token} can modify the filesystem")
 
-    if head in {"env", "printenv"}:
-        # env/printenv can leak credentials into the transcript.
+    if head == "git" and any(
+        token.startswith(("-C", "-c", "--git-dir=", "--work-tree="))
+        or token in {"--git-dir", "--work-tree"}
+        for token in tokens[1:]
+    ):
+        return CommandVerdict(False, "git repository or configuration override requires approval")
+
+    if head in _PATH_COMMANDS and not allow_outside:
         for token in tokens[1:]:
-            if "=" in token or token.lower() in {"-u", "--unset"}:
-                return CommandVerdict(False, "env with assignments could leak secrets")
+            if token.startswith("-"):
+                if "=" not in token:
+                    continue
+                val = token.split("=", 1)[1].strip('\"\'')
+            else:
+                val = token
+            if (val.startswith(("/", "\\", "~"))
+                    or ".." in re.split(r"[\\/]", val)
+                    or re.match(r"^[A-Za-z]:", val)):
+                return CommandVerdict(False, "path argument is outside workspace")
+            if cwd is not None and val:
+                candidate = Path(cwd) / val
+                try:
+                    # 已存在的参数也要解析，避免无分隔符符号链接绕过。
+                    if (any(char in val for char in ("/", "\\", "..", ":", "~"))
+                            or candidate.exists() or candidate.is_symlink()):
+                        resolve_in_workspace(cwd, val, allow_outside=False)
+                except (SandboxError, OSError, ValueError):
+                    return CommandVerdict(False, "path argument is outside workspace")
 
     for token in tokens[1:]:
         if not _SAFE_ARG_RE.match(token):
@@ -235,7 +265,20 @@ def _basename(token: str) -> str:
     return re.split(r"[\\/]", token)[-1] or token
 
 
-def should_auto_approve(tool: str, *, mode: ApprovalMode, command: str | None = None) -> bool:
+def command_head(command: str) -> str | None:
+    """安全解析命令首词，返回小写 basename。"""
+    try:
+        tokens = shlex.split(command, posix=False)
+    except ValueError:
+        return None
+    if not tokens:
+        return None
+    head = tokens[0].strip('\"\'')
+    return _basename(head).lower() if head else None
+
+
+def should_auto_approve(tool: str, *, mode: ApprovalMode, command: str | None = None,
+                        cwd: str | Path | None = None, allow_outside: bool = False) -> bool:
     """Return True when *tool* may run without asking the user."""
     if mode is ApprovalMode.AUTO:
         return True
@@ -247,11 +290,12 @@ def should_auto_approve(tool: str, *, mode: ApprovalMode, command: str | None = 
     if tool in {"list_files", "read_file"}:
         return True
     if tool == "run_shell" and command:
-        return classify_command(command).allowed
+        return classify_command(command, cwd=cwd, allow_outside=allow_outside).allowed
     return False
 
 
-def describe_denial(tool: str, *, mode: ApprovalMode, command: str | None = None) -> str:
+def describe_denial(tool: str, *, mode: ApprovalMode, command: str | None = None,
+                    cwd: str | Path | None = None, allow_outside: bool = False) -> str:
     """Human-readable reason a tool was refused outright."""
     if mode is ApprovalMode.READ_ONLY:
         if tool == "edit_file":
@@ -259,5 +303,5 @@ def describe_denial(tool: str, *, mode: ApprovalMode, command: str | None = None
         if tool == "run_shell":
             return "approval mode is read_only: shell execution is disabled for this session"
     if tool == "run_shell" and command:
-        return classify_command(command).reason
+        return classify_command(command, cwd=cwd, allow_outside=allow_outside).reason
     return f"{tool} is not permitted in {mode.value} mode"

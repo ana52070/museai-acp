@@ -4,7 +4,8 @@ Subcommands:
     (none)              start the ACP stdio server (what an ACP client runs)
     --mock              same, but against the offline mock upstream
     --selftest          run offline self-checks and print a structured report
-    login               wrap `muse-cli auth export` and verify the session
+    login               store a muse.ai cookie and verify the session
+    cleanup             delete stale ACP scratch threads
     print-codeg-config  print a ready-to-paste Codeg custom agent JSON
 
 stdout discipline: only JSON-RPC frames may go to stdout when serving ACP. All
@@ -21,6 +22,7 @@ import json
 import logging
 import shutil
 import sys
+import time
 from pathlib import Path
 
 from . import __version__
@@ -52,13 +54,20 @@ def _harden_console_encoding() -> None:
             reconfigure(errors="backslashreplace")
 
 
-def configure_logging(level: str = "INFO") -> None:
+def configure_logging(level: str = "INFO", *, ascii_only: bool = False) -> None:
     """Send every log line to stderr, never stdout."""
     numeric = getattr(logging, level.upper(), logging.INFO)
     handler = logging.StreamHandler(stream=sys.stderr)
-    handler.setFormatter(
-        logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s", "%H:%M:%S")
-    )
+    class ConsoleFormatter(logging.Formatter):
+        def format(self, record: logging.LogRecord) -> str:
+            text = super().format(record)
+            if ascii_only:
+                return text.encode("ascii", "backslashreplace").decode("ascii")
+            return text
+
+    handler.setFormatter(ConsoleFormatter(
+        "%(asctime)s %(levelname)-7s %(name)s: %(message)s", "%H:%M:%S"
+    ))
     root = logging.getLogger()
     root.handlers.clear()
     root.addHandler(handler)
@@ -371,6 +380,53 @@ def cmd_selftest(config: Config) -> int:
     return 0 if report.ok else 1
 
 
+def cmd_cleanup(config: Config, *, delete_all: bool = False, dry_run: bool = False,
+                min_age: float = 600.0) -> int:
+    """清理达到指定年龄的 ACP 临时线程，输出保持纯 ASCII。"""
+    from .transport import AuthRequired, MuseCliTransport, UpstreamError
+
+    def ascii_text(value: object) -> str:
+        return str(value).encode("ascii", "backslashreplace").decode("ascii")
+
+    async def cleanup() -> int:
+        transport = MuseCliTransport(config)
+        try:
+            await transport.start()
+            threads = await transport.list_scratch_threads()
+            now_ms = time.time() * 1000
+            candidates = []
+            for thread in threads:
+                timestamp = thread.get("updated_at_ms") or thread.get("created_at_ms") or 0
+                age = (now_ms - float(timestamp)) / 1000
+                if delete_all or min_age <= 0 or age > min_age:
+                    candidates.append((thread, age))
+            print(f"Found: {len(candidates)}")
+            deleted = failed = 0
+            for thread, age in candidates:
+                sid = thread["session_id"]
+                if dry_run:
+                    print(ascii_text(f"{sid} age={age:.1f}s title={thread.get('title', '')}"))
+                    continue
+                try:
+                    if await transport.close_thread(sid):
+                        deleted += 1
+                    else:
+                        failed += 1
+                except Exception as exc:  # noqa: BLE001
+                    failed += 1
+                    print(ascii_text(f"Failed to delete {sid}: {exc}"), file=sys.stderr)
+            print(f"Deleted: {deleted}")
+            print(f"Failed: {failed}")
+            return 1 if failed else 0
+        except (AuthRequired, UpstreamError) as exc:
+            print(ascii_text(f"Cleanup error: {exc}"), file=sys.stderr)
+            return 1
+        finally:
+            await transport.aclose()
+
+    return asyncio.run(cleanup())
+
+
 # --------------------------------------------------------------------------- #
 # argument parsing
 # --------------------------------------------------------------------------- #
@@ -390,6 +446,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  museai-acp login           paste a muse.ai cookie and verify it\n"
             "  museai-acp whoami          check the stored login against muse.ai\n"
             "  museai-acp logout          delete the stored login\n"
+            "  museai-acp cleanup         delete stale ACP scratch threads\n"
             "  museai-acp --selftest      run offline self-checks\n"
             "  museai-acp print-codeg-config   print a Codeg custom agent JSON\n"
         ),
@@ -397,8 +454,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("command", nargs="?",
                         choices=["serve", "login", "logout", "whoami",
-                                 "print-codeg-config", "selftest"],
+                                 "print-codeg-config", "selftest", "cleanup"],
                         help="optional subcommand (default: serve)")
+    parser.add_argument("--all", action="store_true", help="cleanup: delete all scratch threads")
+    parser.add_argument("--dry-run", action="store_true", help="cleanup: list without deleting")
+    parser.add_argument("--min-age", type=float, default=600.0,
+                        help="cleanup: minimum thread age in seconds (default: 600)")
     parser.add_argument("--mock", action="store_true",
                         help="use the offline mock upstream (no muse.ai account needed)")
     parser.add_argument("--selftest", action="store_true",
@@ -424,10 +485,12 @@ def main(argv: list[str] | None = None) -> int:
         config.mock = True
     if args.log_level:
         config.log_level = args.log_level.upper()
-    configure_logging(config.log_level)
+    configure_logging(config.log_level, ascii_only=args.command == "cleanup")
 
     if args.selftest or args.command == "selftest":
         return cmd_selftest(config)
+    if args.command == "cleanup":
+        return cmd_cleanup(config, delete_all=args.all, dry_run=args.dry_run, min_age=args.min_age)
     if args.command == "login":
         return cmd_login(config, force=args.force)
     if args.command == "whoami":

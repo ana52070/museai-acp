@@ -170,3 +170,21 @@ def tool_result_message(results: list[str]) -> str:
         "and do not repeat the same call unless it failed and you have a fix):\n\n"
         f"{joined}"
     )
+
+
+def build_mode_transition_prompt(mode: str, approval_mode: str, cwd: str, *,
+                                 include_local_rules: bool, platform_hint: str = "") -> str:
+    """生成模式或审批策略变化时发送给上游的规则更新。"""
+    if mode == "cloud_muse":
+        message = "[System update] Mode is now cloud_muse.\n" + CLOUD_MUSE_PROMPT
+    elif include_local_rules:
+        return "[System update] Mode is now local_coding.\n" + build_system_prompt(
+            mode, approval_mode, cwd, platform_hint=platform_hint
+        )
+    else:
+        message = (
+            "[System update] Mode is now local_coding. Local tools are enabled again; "
+            "cloud capabilities are disabled."
+        )
+    note = APPROVAL_NOTES.get(approval_mode)
+    return message + (f"\n\n{note}" if note else "")

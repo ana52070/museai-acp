@@ -131,6 +131,39 @@ def _json_candidates(raw: str) -> list[str]:
     return candidates
 
 
+def _scan_json_state(text: str, state: tuple[bool | None, bool, bool]
+                     ) -> tuple[bool | None, bool, bool]:
+    """记录对象前缀、字符串和转义状态；非 JSON 文本不启用字符串判断。"""
+    started, quoted, escaped = state
+    for char in text:
+        if started is None:
+            if char.isspace():
+                continue
+            started = char == "{"
+        elif started:
+            if escaped:
+                escaped = False
+            elif quoted and char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = not quoted
+    return started, quoted, escaped
+
+
+def _find_closing_tag(buf: str, body_prefix: str = "", *,
+                      state: tuple[bool | None, bool, bool] = (None, False, False)
+                      ) -> re.Match[str] | None:
+    """跳过 JSON 字符串内的闭合标签，支持已消费前缀的状态。"""
+    state = _scan_json_state(body_prefix, state)
+    offset = 0
+    for match in CLOSE_RE.finditer(buf):
+        state = _scan_json_state(buf[offset:match.start()], state)
+        if not state[1]:
+            return match
+        offset = match.start()
+    return None
+
+
 class ToolCallParser:
     """Incremental ``<muse_tool>`` parser.
 
@@ -138,7 +171,8 @@ class ToolCallParser:
     once the stream ends. Every returned event is safe to act on immediately.
     """
 
-    __slots__ = ("_body_len", "_body_parts", "_buf", "_in_tag", "_name")
+    __slots__ = ("_body_len", "_body_parts", "_buf", "_discarding_tag", "_in_tag",
+                 "_json_state", "_name")
 
     def __init__(self) -> None:
         self._buf = ""
@@ -146,6 +180,8 @@ class ToolCallParser:
         self._name = ""
         self._body_parts: list[str] = []
         self._body_len = 0
+        self._discarding_tag = False
+        self._json_state: tuple[bool | None, bool, bool] = (None, False, False)
 
     # -- public API ---------------------------------------------------------
 
@@ -199,7 +235,7 @@ class ToolCallParser:
             return True
 
         # buf starts with "<" -- could it still become the open tag?
-        candidate = buf[: len(OPEN_TAG)]
+        candidate = buf[: len(OPEN_TAG)].lower()
         if len(buf) < len(OPEN_TAG) and OPEN_TAG.startswith(candidate):
             if final:
                 # Stream ended mid-prefix: it was literal text all along.
@@ -208,7 +244,7 @@ class ToolCallParser:
                 return False
             return False  # hold, wait for more input
 
-        if not buf.startswith(OPEN_TAG):
+        if not buf.lower().startswith(OPEN_TAG):
             # Definitely not a tool tag; release the "<" and continue.
             events.append(TextEvent("<"))
             self._buf = buf[1:]
@@ -236,32 +272,40 @@ class ToolCallParser:
         """Advance the inside-a-tool-tag state."""
         buf = self._buf
 
-        match = CLOSE_RE.search(buf)
+        match = _find_closing_tag(buf, state=self._json_state)
         if match is None:
             # No closing tag yet. Keep a short tail in the buffer, because the
             # closing tag may be split across chunks ("</muse" + "_tool>").
             # Only the tail can be a partial close tag, so everything before it
             # is definitely body content.
             keep = len(_CLOSE_TAG) - 1
+            # 保留可变空白闭合标签的完整后缀。
+            last_lt = buf.rfind("<")
+            if last_lt >= 0 and re.fullmatch(r"</muse_tool\s*", buf[last_lt:], re.IGNORECASE):
+                keep = max(keep, len(buf) - last_lt)
             if len(buf) > keep:
                 emit = buf[:-keep]
-                self._body_parts.append(emit)
-                self._body_len += len(emit)
+                self._consume_body(emit)
                 self._buf = buf[-keep:]
             else:
                 self._buf = buf
 
-            if self._body_len + len(self._buf) > MAX_TAG_BYTES:
+            if (not self._discarding_tag
+                    and self._body_len + len(self._buf.encode("utf-8")) > MAX_TAG_BYTES):
                 events.append(
                     ToolParseError(
                         "tool tag exceeded the 1 MiB limit and was discarded",
                         name=self._name,
                     )
                 )
-                self._reset_tag()
-                return False
+                self._discarding_tag = True
+                self._body_parts = []
 
             if final:
+                if self._discarding_tag:
+                    self._buf = ""
+                    self._reset_tag()
+                    return False
                 # Nothing more is coming: the tail is body, and the tag is cut.
                 self._body_parts.append(self._buf)
                 self._body_len += len(self._buf)
@@ -277,19 +321,34 @@ class ToolCallParser:
                 self._reset_tag()
             return False
 
-        body = "".join(self._body_parts) + buf[: match.start()]
+        body_tail = buf[:match.start()]
+        oversized = self._body_len + len(body_tail.encode("utf-8")) > MAX_TAG_BYTES
+        discarded = self._discarding_tag
+        body = "" if discarded or oversized else "".join(self._body_parts) + body_tail
         self._buf = buf[match.end() :]
         name = self._name
         self._reset_tag()
 
-        events.append(_build_call(name, body))
+        if oversized and not discarded:
+            events.append(ToolParseError(
+                "tool tag exceeded the 1 MiB limit and was discarded", name=name))
+        elif not discarded:
+            events.append(_build_call(name, body))
         return True
+
+    def _consume_body(self, text: str) -> None:
+        self._json_state = _scan_json_state(text, self._json_state)
+        if not self._discarding_tag:
+            self._body_parts.append(text)
+            self._body_len += len(text.encode("utf-8"))
 
     def _reset_tag(self) -> None:
         self._in_tag = False
         self._name = ""
         self._body_parts = []
         self._body_len = 0
+        self._discarding_tag = False
+        self._json_state = (None, False, False)
 
 
 def _extract_name(open_tag: str) -> str:

@@ -39,6 +39,7 @@ const { createWriteStream } = require("node:fs");
 const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const path = require("node:path");
+const crypto = require("node:crypto");
 const { pipeline } = require("node:stream/promises");
 
 const pkgRoot = path.join(__dirname, "..");
@@ -95,7 +96,7 @@ function proxyAgent() {
   }
 }
 
-function httpsGet(url, agent, redirects = 0, extraHeaders = {}) {
+function httpsGet(url, agent, redirects = 0, extraHeaders = {}, statuses = [200, 206]) {
   // Both protocols: GitHub is https, but an internal mirror or a proxy endpoint may
   // be plain http, and refusing those made the base-override useless.
   const client = url.startsWith("http:") ? require("node:http") : require("node:https");
@@ -117,11 +118,14 @@ function httpsGet(url, agent, redirects = 0, extraHeaders = {}) {
           // A cross-host redirect (GitHub -> S3) must not carry the Range header
           // blindly; harmless in practice, but re-send it so a resumed transfer
           // stays resumed across the hop.
-          resolve(httpsGet(res.headers.location, agent, redirects + 1, extraHeaders));
+          resolve(httpsGet(
+            new URL(res.headers.location, url).href, agent, redirects + 1,
+            extraHeaders, statuses
+          ));
           return;
         }
         // 206 is a partial response, which is exactly what a resume asks for.
-        if (res.statusCode !== 200 && res.statusCode !== 206) {
+        if (!statuses.includes(res.statusCode)) {
           res.resume();
           reject(new Error(`HTTP ${res.statusCode} for ${url}`));
           return;
@@ -195,6 +199,87 @@ async function download(url, dest, agent) {
   throw lastError || new Error("download failed");
 }
 
+async function verifyChecksum(url, tarball, agent) {
+  const res = await httpsGet(`${url}.sha256`, agent, 0, {}, [200, 404]);
+  if (res.statusCode === 404) {
+    res.resume();
+    if (process.env.MUSEAI_ACP_REQUIRE_SHA256 === "1") {
+      throw new Error(`checksum required but sidecar is missing: ${url}.sha256`);
+    }
+    if (process.env.MUSEAI_ACP_DEBUG) {
+      console.error("museai-acp: checksum sidecar missing (HTTP 404), continuing");
+    }
+    return;
+  }
+  let text = "";
+  res.setEncoding("utf8");
+  for await (const chunk of res) {
+    text += chunk;
+    if (text.length > 65536) throw new Error("checksum sidecar is too large");
+  }
+  const match = /^([0-9a-f]{64})(?:\s|$)/i.exec(text.split(/\r?\n/, 1)[0]);
+  if (!match) throw new Error("invalid checksum sidecar format");
+  const hash = crypto.createHash("sha256");
+  for await (const chunk of fs.createReadStream(tarball)) hash.update(chunk);
+  const actual = hash.digest("hex");
+  if (actual !== match[1].toLowerCase()) {
+    await fsp.rm(tarball, { force: true });
+    throw new Error(`checksum mismatch: expected ${match[1]}, got ${actual}`);
+  }
+}
+
+async function acquireInstallLock() {
+  const lockPath = path.join(pkgRoot, ".install.lock");
+  const deadline = Date.now() + 120000;
+  const owner = JSON.stringify({ pid: process.pid, ts: Date.now() });
+  while (true) {
+    let handle;
+    try {
+      handle = await fsp.open(lockPath, "wx");
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+      try {
+        const stat = await fsp.stat(lockPath);
+        let ts = stat.mtimeMs;
+        try {
+          const metadata = JSON.parse(await fsp.readFile(lockPath, "utf8"));
+          if (Number.isFinite(metadata.ts)) ts = Math.max(ts, metadata.ts);
+        } catch (readError) {
+          if (readError.code === "ENOENT") continue;
+          if (!(readError instanceof SyntaxError)) throw readError;
+        }
+        if (Date.now() - ts > 300000) {
+          await fsp.rm(lockPath, { force: true });
+          continue;
+        }
+      } catch (statError) {
+        if (statError.code !== "ENOENT") throw statError;
+      }
+      if (Date.now() >= deadline) throw new Error("timed out waiting for install lock");
+      await sleep(200);
+      continue;
+    }
+    try {
+      await handle.writeFile(owner);
+    } catch (err) {
+      await fsp.rm(lockPath, { force: true }).catch(() => {});
+      throw err;
+    } finally {
+      await handle.close();
+    }
+    return async () => {
+      // 只释放自己持有的锁，避免误删陈旧锁回收后其他进程的新锁。
+      try {
+        if (await fsp.readFile(lockPath, "utf8") === owner) {
+          await fsp.rm(lockPath, { force: true });
+        }
+      } catch (err) {
+        if (err.code !== "ENOENT") throw err;
+      }
+    };
+  }
+}
+
 async function extract(tarball, dest) {
   await fsp.mkdir(dest, { recursive: true });
   // The archive holds the executable at its root (see scripts/package_binary.py),
@@ -243,26 +328,43 @@ async function ensureBinary({ quiet = false } = {}) {
   // asset is resumable, but resuming one from a different version would splice two
   // archives together. A fresh version therefore starts from zero.
   const tmp = path.join(pkgRoot, `.download-${asset}`);
-  log(`museai-acp: downloading ${asset}`);
+  const releaseLock = await acquireInstallLock();
+  let stagingDir;
 
   try {
-    await download(url, tmp, proxyAgent());
-    await extract(tmp, BIN_DIR);
-    await fsp.rm(tmp, { force: true });
+    if (fs.existsSync(existing)) return existing;
+    log(`museai-acp: downloading ${asset}`);
+    const agent = proxyAgent();
+    await download(url, tmp, agent);
+    await verifyChecksum(url, tmp, agent);
+    stagingDir = await fsp.mkdtemp(path.join(pkgRoot, "lib", `.bin-staging-${process.pid}-`));
+    await extract(tmp, stagingDir);
 
-    const bin = path.join(BIN_DIR, EXE);
-    if (!fs.existsSync(bin)) {
+    const stagedBin = path.join(stagingDir, EXE);
+    if (!fs.existsSync(stagedBin)) {
       throw new Error("archive did not contain the expected executable");
     }
     if (process.platform !== "win32") {
-      await fsp.chmod(bin, 0o755);
+      await fsp.chmod(stagedBin, 0o755);
     }
-    log(`museai-acp: installed ${bin}`);
-    return bin;
+    // 完整验证后才替换目录；Windows 不能直接覆盖已存在的目录。
+    await fsp.rm(BIN_DIR, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    await fsp.rename(stagingDir, BIN_DIR);
+    log(`museai-acp: installed ${existing}`);
+    return existing;
   } catch (err) {
-    await fsp.rm(tmp, { force: true }).catch(() => {});
     err.url = url;
     throw err;
+  } finally {
+    try {
+      await fsp.rm(tmp, { force: true });
+    } finally {
+      try {
+        if (stagingDir) await fsp.rm(stagingDir, { recursive: true, force: true });
+      } finally {
+        await releaseLock();
+      }
+    }
   }
 }
 

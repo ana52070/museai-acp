@@ -24,7 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from .config import Config
-from .transport import Cancelled, Upstream, UpstreamError
+from .transport import AuthRequired, Upstream
 
 log = logging.getLogger("museai_acp.pool")
 
@@ -57,12 +57,14 @@ class PoolStats:
     created: int
     deleted: int
     failures: int
+    halted_reason: str | None = None
 
     def describe(self) -> str:
         return (
             f"target={self.target} ready={self.ready} loaned={self.loaned} "
             f"pending={self.pending} created={self.created} "
             f"deleted={self.deleted} failures={self.failures}"
+            + (f" halted={self.halted_reason}" if self.halted_reason else "")
         )
 
 
@@ -85,6 +87,13 @@ class WarmThreadPool:
         self._created = 0
         self._deleted = 0
         self._failures = 0
+        self._halted_reason: str | None = None
+        self._consecutive_failures = 0
+        self._max_consecutive_failures = 5
+        self._backoff_base_sec = 2.0
+        self._backoff_max_sec = 60.0
+        self._reaper: asyncio.Task | None = None
+        self._sweep: asyncio.Task | None = None
 
         self._lock = asyncio.Lock()
         self._closed = False
@@ -104,24 +113,34 @@ class WarmThreadPool:
             created=self._created,
             deleted=self._deleted,
             failures=self._failures,
+            halted_reason=self._halted_reason,
         )
 
     # -- lifecycle ----------------------------------------------------------
 
     async def start(self) -> None:
         """Begin maintaining the pool. Returns immediately."""
+        if self._closed:
+            return
+        if self._upstream.name != "mock" and self._sweep is None:
+            self._sweep = asyncio.create_task(self._sweep_at_start(), name="museai-orphan-sweep")
         if self._target == 0:
             log.info("warm pool disabled (MUSEAI_WARM_POOL_SIZE=0)")
             return
+        if self._config.warm_pool_idle_ttl_sec > 0 and self._reaper is None:
+            self._reaper = asyncio.create_task(self._reaper_loop(), name="museai-pool-reaper")
         self._kick()
 
     async def aclose(self) -> None:
         """Stop refilling, then delete every thread we still own."""
         self._closed = True
 
-        task, self._pending = self._pending, None
-        if task is not None and not task.done():
-            task.cancel()
+        tasks = [task for task in (self._pending, self._reaper, self._sweep) if task is not None]
+        self._pending = self._reaper = self._sweep = None
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        for task in tasks:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
 
@@ -146,18 +165,24 @@ class WarmThreadPool:
         Never blocks on warming: an ACP session that arrives before the pool is
         ready creates its own thread and the pool refills in the background.
         """
-        async with self._lock:
-            while self._ready:
+        while not self._closed:
+            async with self._lock:
+                if not self._ready:
+                    self._kick()
+                    return None
                 candidate = self._ready.pop(0)
-                if candidate.error:
-                    continue
-                candidate.loaned = True
-                self._loaned[candidate.thread_id] = candidate
-                log.info("warm pool: loaned %s", candidate.thread_id)
-                self._changed()
-                self._kick()
-                return candidate
-            return None
+                expired = self._is_expired(candidate)
+                if not candidate.error and not expired:
+                    candidate.loaned = True
+                    self._loaned[candidate.thread_id] = candidate
+                    log.info("warm pool: loaned %s", candidate.thread_id)
+                    self._changed()
+                    self._kick()
+                    return candidate
+            log.info("discarding expired or unusable warm thread %s", candidate.thread_id)
+            await self._delete_owned(candidate.thread_id)
+            self._kick()
+        return None
 
     def register_external(self, thread_id: str) -> None:
         """Track a thread created outside the pool so it is cleaned up too."""
@@ -198,6 +223,8 @@ class WarmThreadPool:
             if await self._delete_owned(pooled.thread_id):
                 removed += 1
 
+        self._halted_reason = None
+        self._consecutive_failures = 0
         self._kick()
         return removed
 
@@ -212,7 +239,7 @@ class WarmThreadPool:
 
     def _kick(self) -> None:
         """Ensure a background warm-up task is running."""
-        if self._closed or self._target == 0:
+        if self._closed or self._target == 0 or self._halted_reason is not None:
             return
         if self._pending is not None and not self._pending.done():
             return
@@ -227,24 +254,40 @@ class WarmThreadPool:
         first.
         """
         try:
-            async with self._lock:
-                need = self._target - len(self._ready)
-            if need <= 0 or self._closed:
-                return
-            await self._warm_one()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - a warm failure is not fatal
-            self._failures += 1
-            log.warning("warm-up failed: %s", exc)
-        finally:
-            # Refill again if we are still short and not closing.
-            if not self._closed:
+            while not self._closed and self._halted_reason is None:
                 async with self._lock:
-                    short = (self._target - len(self._ready)) > 0
-                if short:
-                    self._pending = None
-                    self._kick()
+                    need = self._target - len(self._ready)
+                if need <= 0:
+                    return
+                try:
+                    await self._warm_one()
+                except AuthRequired as exc:
+                    self._failures += 1
+                    self._consecutive_failures += 1
+                    self._halted_reason = str(exc)
+                    log.warning("warm-up auth failed; halting pool refill: %s", exc)
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    self._failures += 1
+                    self._consecutive_failures += 1
+                    if self._consecutive_failures >= self._max_consecutive_failures:
+                        self._halted_reason = (
+                            f"circuit open after {self._consecutive_failures} consecutive failures: {exc}"
+                        )
+                        log.warning("%s", self._halted_reason)
+                        return
+                    delay = min(
+                        self._backoff_base_sec * (2 ** (self._consecutive_failures - 1)),
+                        self._backoff_max_sec,
+                    )
+                    log.warning("warm-up failed; retrying in %.2fs: %s", delay, exc)
+                    if self._closed:
+                        return
+                    await asyncio.sleep(delay)
+                else:
+                    self._consecutive_failures = 0
+        finally:
+            self._changed()
 
     async def _warm_one(self) -> None:
         """Create a thread, send a throwaway message, then park it as ready."""
@@ -256,15 +299,14 @@ class WarmThreadPool:
         pooled = PooledThread(thread_id=thread_id, created_at=time.time(), title=title)
 
         try:
-            await self._upstream.send(thread_id, WARMUP_MESSAGE)
-        except Cancelled:
+            timeout = self._config.warm_pool_ready_timeout_sec
+            if timeout > 0:
+                await asyncio.wait_for(self._upstream.send(thread_id, WARMUP_MESSAGE), timeout)
+            else:
+                await self._upstream.send(thread_id, WARMUP_MESSAGE)
+        except (Exception, asyncio.CancelledError):
             await self._delete_owned(thread_id)
-            return
-        except UpstreamError as exc:
-            # Keep the thread: it exists, and a failed warm-up message does not
-            # mean the thread is unusable. Record the error for diagnostics.
-            pooled.error = str(exc)
-            log.warning("warm-up message failed for %s: %s", thread_id, exc)
+            raise
 
         pooled.ready = True
         pooled.warmup_seconds = time.monotonic() - started
@@ -280,6 +322,60 @@ class WarmThreadPool:
             thread_id, pooled.warmup_seconds, len(self._ready), self._target,
         )
         self._changed()
+
+    def _is_expired(self, pooled: PooledThread) -> bool:
+        ttl = self._config.warm_pool_idle_ttl_sec
+        return ttl > 0 and time.time() - pooled.created_at > ttl
+
+    async def _reaper_loop(self) -> None:
+        """周期回收空闲超期线程，借出线程不参与回收。"""
+        interval = min(60.0, max(1.0, self._config.warm_pool_idle_ttl_sec / 2))
+        while not self._closed:
+            await asyncio.sleep(interval)
+            async with self._lock:
+                expired = [pooled for pooled in self._ready if self._is_expired(pooled)]
+                expired_ids = {pooled.thread_id for pooled in expired}
+                self._ready = [pooled for pooled in self._ready if pooled.thread_id not in expired_ids]
+            for pooled in expired:
+                log.info("reaping expired warm thread %s", pooled.thread_id)
+                await self._delete_owned(pooled.thread_id)
+            if expired:
+                self._changed()
+                self._kick()
+
+    async def _sweep_at_start(self) -> None:
+        try:
+            await self.sweep_orphans(
+                min_age_sec=max(self._config.warm_pool_idle_ttl_sec, 600.0),
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("startup orphan sweep failed: %s", exc)
+
+    async def sweep_orphans(self, *, min_age_sec: float = 600.0) -> tuple[int, int]:
+        """删除超过指定年龄且不属于本进程的临时会话，返回成功数和失败数。"""
+        items = await self._upstream.list_scratch_threads()
+        deleted = failed = 0
+        now_ms = time.time() * 1000
+        for item in items:
+            thread_id = str(item.get("session_id") or item.get("id") or "")
+            if not thread_id or thread_id in self._owned or self._closed:
+                continue
+            timestamp = item.get("updated_at_ms") or item.get("created_at_ms")
+            if min_age_sec > 0:
+                try:
+                    if not timestamp or (now_ms - float(timestamp)) / 1000 <= min_age_sec:
+                        continue
+                except (TypeError, ValueError, OverflowError):
+                    continue
+            try:
+                if await self._upstream.close_thread(thread_id):
+                    deleted += 1
+                else:
+                    failed += 1
+            except Exception as exc:  # noqa: BLE001
+                log.warning("failed to delete orphan thread %s: %s", thread_id, exc)
+                failed += 1
+        return deleted, failed
 
     async def _delete_owned(self, thread_id: str) -> bool:
         """Delete a thread we created. Keeps it in `_owned` if deletion fails."""

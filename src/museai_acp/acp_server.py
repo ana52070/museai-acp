@@ -16,9 +16,11 @@ this package goes to stderr, so the client's stdout stays parseable.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import platform
+import threading
 import uuid
 from dataclasses import dataclass, field
 
@@ -28,17 +30,25 @@ from acp.interfaces import Agent, Client
 
 from . import __version__
 from .config import Config
-from .parser import TextEvent, ToolCall, ToolCallParser, ToolParseError
+from .parser import TextEvent, ToolCall, ToolCallParser, ToolParseError, parse_all
 from .prompts import (
     APPROVAL_ASK_DESCRIPTION,
     APPROVAL_AUTO_DESCRIPTION,
     APPROVAL_READ_ONLY_DESCRIPTION,
     CLOUD_MUSE_MODE_DESCRIPTION,
     LOCAL_CODING_MODE_DESCRIPTION,
+    build_mode_transition_prompt,
     build_system_prompt,
     tool_result_message,
 )
-from .security import ApprovalMode, SandboxError, describe_denial, should_auto_approve
+from .security import (
+    ApprovalMode,
+    SandboxError,
+    command_head,
+    describe_denial,
+    resolve_in_workspace,
+    should_auto_approve,
+)
 from .thread_pool import WarmThreadPool
 from .tools import dispatch_tool
 from .transport import AuthRequired, Cancelled, ReplyChunk, Upstream, UpstreamError
@@ -58,10 +68,6 @@ SLASH_COMMANDS = [
     ("help", "List available slash commands"),
 ]
 
-# How long we wait for the upstream to answer one tool round before giving up.
-_TOOL_ROUND_TIMEOUT = 300.0
-
-
 # --------------------------------------------------------------------------- #
 # session state
 # --------------------------------------------------------------------------- #
@@ -78,6 +84,9 @@ class Session:
     approval: ApprovalMode = ApprovalMode.ASK
     created_at: float = 0.0
     warm: bool = False
+    applied_mode: str | None = None
+    applied_approval: ApprovalMode | None = None
+    sent_local_prompt: bool = False
 
     # upstream conversation history: roles are "user" / "assistant"
     history: list[dict] = field(default_factory=list)
@@ -117,6 +126,7 @@ class MuseAIAgent(Agent):
         self._pool = pool
         self._conn: Client | None = None
         self._sessions: dict[str, Session] = {}
+        self._owned_threads: set[str] = set()
         self._closed = False
         self._background: set[asyncio.Task] = set()
 
@@ -214,6 +224,9 @@ class MuseAIAgent(Agent):
             protocol_version=acp.PROTOCOL_VERSION,
             agent_capabilities=acp.schema.AgentCapabilities(
                 load_session=False,
+                session_capabilities=acp.schema.SessionCapabilities(
+                    close=acp.schema.SessionCloseCapabilities()
+                ),
                 prompt_capabilities=acp.schema.PromptCapabilities(
                     image=False, audio=False, embedded_context=False
                 ),
@@ -280,6 +293,7 @@ class MuseAIAgent(Agent):
             created_at=_now(),
             warm=warm,
         )
+        self._owned_threads.add(thread_id)
         self._sessions[session_id] = session
         log.info(
             "session/new id=%s mode=%s approval=%s cwd=%s thread=%s warm=%s",
@@ -344,9 +358,11 @@ class MuseAIAgent(Agent):
     async def _cleanup_thread(self, session: Session) -> None:
         try:
             if self._pool is not None:
-                await self._pool.release(session.thread_id, delete=True)
+                deleted = await self._pool.release(session.thread_id, delete=True)
             else:
-                await self._upstream.close_thread(session.thread_id)
+                deleted = await self._upstream.close_thread(session.thread_id)
+            if deleted:
+                self._owned_threads.discard(session.thread_id)
         except Exception as exc:  # noqa: BLE001
             log.warning("thread cleanup failed for %s: %s", session.thread_id, exc)
 
@@ -383,7 +399,10 @@ class MuseAIAgent(Agent):
             raise RequestError.invalid_params(
                 {"detail": f"unknown config option {config_id!r}"}
             )
-        session.approval = ApprovalMode.parse(str(value), default=session.approval)
+        normalized = str(value).strip().lower().replace("-", "_")
+        if normalized not in {"ask", "read_only", "auto"}:
+            raise RequestError.invalid_params({"detail": f"invalid approval_mode: {value!r}"})
+        session.approval = ApprovalMode.parse(normalized)
         log.info(
             "session/set_config_option id=%s approval=%s", session_id, session.approval.value
         )
@@ -507,6 +526,14 @@ class MuseAIAgent(Agent):
                 raise Cancelled()
 
             if not calls:
+                if (self._upstream.name != "mock" and reply.strip()
+                        and len(reply.strip()) < 120 and reply.strip().endswith((":", "："))):
+                    log.warning("upstream stopped before emitting a tool call")
+                    await self._chunk(
+                        session.session_id,
+                        "\n\n_(muse.ai stopped before emitting a tool call; "
+                        "send 'continue' to retry.)_",
+                    )
                 # No tool call: the turn is finished.
                 if not plain_text.strip() and not reply.strip():
                     await self._chunk(
@@ -547,77 +574,91 @@ class MuseAIAgent(Agent):
         parser = ToolCallParser() if parse_tools else None
         calls: list[ToolCall] = []
         plain: list[str] = []
+        streamed_any = False
+        chunk_queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+        async def _drain_chunks() -> None:
+            while (piece := await chunk_queue.get()) is not None:
+                await self._chunk(session.session_id, piece)
+
+        drain_task = asyncio.create_task(_drain_chunks())
 
         def emit_events(events) -> None:
             for event in events:
                 if isinstance(event, TextEvent):
-                    plain.append(event.text)
                     if event.text:
-                        self._spawn(
-                            self._chunk(session.session_id, event.text),
-                            name="agent-chunk",
-                        )
+                        plain.append(event.text)
+                        chunk_queue.put_nowait(event.text)
                 elif isinstance(event, ToolCall):
                     calls.append(event)
                 elif isinstance(event, ToolParseError):
-                    calls.append(
-                        ToolCall(
-                            name=event.name or "unknown",
-                            arguments={},
-                            raw_body=event.raw_body,
-                            repaired=False,
-                            notes=[f"PARSE_ERROR: {event.message}"],
-                        )
-                    )
+                    calls.append(ToolCall(
+                        name=event.name or "unknown", arguments={},
+                        raw_body=event.raw_body, repaired=False,
+                        notes=[f"PARSE_ERROR: {event.message}"],
+                    ))
 
         def on_chunk(chunk: ReplyChunk) -> None:
+            nonlocal streamed_any
             if not chunk.text:
                 return
+            streamed_any = True
             if parser is None:
-                self._spawn(
-                    self._chunk(session.session_id, chunk.text), name="agent-chunk"
-                )
-                return
-            emit_events(parser.feed(chunk.text))
-
-        prompt_text = self._with_system_context(session, text)
+                chunk_queue.put_nowait(chunk.text)
+            else:
+                emit_events(parser.feed(chunk.text))
 
         try:
-            result = await self._upstream.send(
-                session.thread_id, prompt_text, on_chunk=on_chunk, cancel=cancel
-            )
-        except AuthRequired:
-            raise
-        except Cancelled:
-            raise
-        except UpstreamError as exc:
-            if cancel.is_set():
-                raise Cancelled() from exc
-            raise
-
-        # The transport may have emitted the reply in one final chunk that the
-        # callback already handled; flush whatever the parser still holds.
-        if parser is not None:
-            emit_events(parser.flush())
+            prompt_text = self._with_system_context(session, text)
+            try:
+                result = await self._upstream.send(
+                    session.thread_id, prompt_text, on_chunk=on_chunk, cancel=cancel
+                )
+            except UpstreamError as exc:
+                if cancel.is_set():
+                    raise Cancelled() from exc
+                raise
+            if parser is not None:
+                emit_events(parser.flush())
+                if getattr(result, "rewritten", False):
+                    final_events = parse_all(result.text)
+                    recover_calls = not calls
+                    recover_text = not plain
+                    emit_events([
+                        event for event in final_events
+                        if (isinstance(event, TextEvent) and recover_text)
+                        or (isinstance(event, (ToolCall, ToolParseError)) and recover_calls)
+                    ])
+            elif getattr(result, "rewritten", False) and not streamed_any:
+                chunk_queue.put_nowait(result.text)
+        finally:
+            chunk_queue.put_nowait(None)
+            await drain_task
 
         session.history.append({"role": "user", "content": text})
         session.history.append({"role": "assistant", "content": result.text})
         return result.text, calls, "".join(plain)
 
     def _with_system_context(self, session: Session, text: str) -> str:
-        """Prefix the first message of a thread with the mode's system prompt.
-
-        muse.ai threads have no separate system role, so the instructions ride
-        along with the first user turn.
-        """
-        if session.history:
+        """首次注入完整规则，并在模式或审批策略变更后同步上游。"""
+        platform_hint = f"{platform.system()} {platform.release()}"
+        if session.applied_mode is None:
+            prompt = build_system_prompt(
+                session.mode, session.approval.value, session.cwd,
+                platform_hint=platform_hint,
+            )
+        elif (session.mode != session.applied_mode
+              or session.approval != session.applied_approval):
+            prompt = build_mode_transition_prompt(
+                session.mode, session.approval.value, session.cwd,
+                include_local_rules=(session.mode == MODE_LOCAL and not session.sent_local_prompt),
+                platform_hint=platform_hint,
+            )
+        else:
             return text
-        prompt = build_system_prompt(
-            session.mode,
-            session.approval.value,
-            session.cwd,
-            platform_hint=f"{platform.system()} {platform.release()}",
-        )
+        session.applied_mode = session.mode
+        session.applied_approval = session.approval
+        session.sent_local_prompt |= session.mode == MODE_LOCAL
         return f"{prompt}\n\n---\n\nUser request:\n{text}"
 
     async def _execute_calls(self, session: Session,
@@ -686,12 +727,29 @@ class MuseAIAgent(Agent):
             acp.schema.ToolCallProgress(tool_call_id=tool_call_id, status="in_progress"),
         )
 
-        result = await asyncio.get_running_loop().run_in_executor(
-            None,
-            lambda: dispatch_tool(
-                session.cwd, call.name, call.arguments, config=self._config
-            ),
-        )
+        cancel_flag = threading.Event()
+        cancel = session.cancel
+        if cancel.is_set():
+            cancel_flag.set()
+
+        async def watch_cancel() -> None:
+            await cancel.wait()
+            cancel_flag.set()
+
+        watcher = asyncio.create_task(watch_cancel())
+        try:
+            result = await asyncio.get_running_loop().run_in_executor(
+                None,
+                lambda: dispatch_tool(
+                    session.cwd, call.name, call.arguments, config=self._config,
+                    cancel_event=cancel_flag,
+                ),
+            )
+        finally:
+            cancel_flag.set()
+            watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watcher
 
         # 4. report
         await self._update(
@@ -721,29 +779,27 @@ class MuseAIAgent(Agent):
                 "edit_file, run_shell"
             )
 
-        # `read_only` denies mutation outright, never prompting.
-        if session.approval is ApprovalMode.READ_ONLY and tool in {
-            "edit_file", "run_shell"
-        }:
-            return False, describe_denial(tool, mode=session.approval, command=command)
-
-        if should_auto_approve(tool, mode=session.approval, command=command):
-            return True, ""
-
-        if tool in session.trusted:
-            return True, ""
-
-        # Path validation happens before we bother the user with a dialog.
         if tool in {"read_file", "edit_file", "list_files"}:
             path = str(call.arguments.get("path") or ".")
             try:
-                from .security import resolve_in_workspace
-
                 resolve_in_workspace(
                     session.cwd, path, allow_outside=self._config.allow_outside_cwd
                 )
             except SandboxError as exc:
                 return False, str(exc)
+
+        policy = {"mode": session.approval, "command": command, "cwd": session.cwd,
+                  "allow_outside": self._config.allow_outside_cwd}
+        if session.approval is ApprovalMode.READ_ONLY and tool in {"edit_file", "run_shell"}:
+            return False, describe_denial(tool, **policy)
+        if should_auto_approve(tool, **policy):
+            return True, ""
+        head = command_head(command) if tool == "run_shell" else None
+        trust_key = f"run_shell:{head}" if head else tool
+        if tool == "run_shell" and not head:
+            trust_key = ""
+        if trust_key in session.trusted:
+            return True, ""
 
         return await self._ask_permission(session, call, tool_call_id, kind)
 
@@ -793,7 +849,12 @@ class MuseAIAgent(Agent):
             option_id = getattr(outcome, "option_id", "")
             if option_id in {"allow_once", "allow_always"}:
                 if option_id == "allow_always":
-                    session.trusted.add(call.name)
+                    if call.name == "run_shell":
+                        head = command_head(str(call.arguments.get("command") or ""))
+                        if head:
+                            session.trusted.add(f"run_shell:{head}")
+                    else:
+                        session.trusted.add(call.name)
                     log.info("session %s trusts tool %s for this session",
                              session.session_id, call.name)
                 return True, ""
@@ -885,16 +946,36 @@ class MuseAIAgent(Agent):
 
         for session in list(self._sessions.values()):
             session.cancel.set()
+            self._owned_threads.add(session.thread_id)
         self._sessions.clear()
 
-        for task in list(self._background):
+        tasks = list(self._background)
+        cleanup_tasks = [task for task in tasks if task.get_name().startswith("cleanup-")]
+        ordinary_tasks = [task for task in tasks if task not in cleanup_tasks]
+        for task in ordinary_tasks:
             task.cancel()
-        if self._background:
-            await asyncio.gather(*self._background, return_exceptions=True)
+        await asyncio.gather(*ordinary_tasks, return_exceptions=True)
+        if cleanup_tasks:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*cleanup_tasks, return_exceptions=True), timeout=15.0
+                )
+            except TimeoutError:
+                log.warning("thread cleanup timed out; retrying remaining threads")
         self._background.clear()
 
         if self._pool is not None:
+            pool_owned = set(self._pool.owned_thread_ids())
             await self._pool.aclose()
+            self._owned_threads.difference_update(
+                pool_owned - set(self._pool.owned_thread_ids())
+            )
+        for tid in list(self._owned_threads):
+            try:
+                if await self._upstream.close_thread(tid):
+                    self._owned_threads.discard(tid)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("thread cleanup failed for %s: %s", tid, exc)
 
 
 # --------------------------------------------------------------------------- #

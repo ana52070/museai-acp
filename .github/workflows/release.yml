@@ -56,7 +56,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: binary-${{ matrix.platform }}
-          path: dist-release/museai-acp-*.tar.gz
+          path: |
+            dist-release/museai-acp-*.tar.gz
+            dist-release/museai-acp-*.tar.gz.sha256
           if-no-files-found: error
 
   publish:
@@ -126,6 +128,7 @@ jobs:
             dist/*.whl
             dist/*.tar.gz
             dist-release/museai-acp-*.tar.gz
+            dist-release/museai-acp-*.tar.gz.sha256
           draft: false
           prerelease: false
           fail_on_unmatched_files: true

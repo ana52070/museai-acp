@@ -1,6 +1,6 @@
-# museai-acp v0.1.6
+# museai-acp v0.1.7
 
-**Seventh cut of the first public release.** An ACP (Agent Client Protocol) adapter that puts your own
+**Eighth cut of the first public release.** An ACP (Agent Client Protocol) adapter that puts your own
 [muse.ai](https://muse.ai) personal agent inside Codeg and Zed — single process, no public
 tunnel, no headless browser.
 
@@ -8,7 +8,8 @@ tunnel, no headless browser.
 > its generated config would not register. See *Fixed since v0.1.0* below.
 
 > **On npm:** `npm install -g museai-acp`. v0.1.4 was the first npm release; v0.1.5 made the download
-> resumable; v0.1.6 removes the dependency on npm's postinstall ever running.
+> resumable; v0.1.6 removed the dependency on npm's postinstall; v0.1.7 adds SHA-256 verification,
+> concurrent install locking, atomic staging, and full runtime reliability/security hardening.
 
 > Not to be confused with [`BrokkAi/muse-acp`](https://github.com/BrokkAi/muse-acp), which adapts
 > **Meta Muse Code** (a terminal coding tool). This project adapts **Meta `muse.ai`**, the personal
@@ -20,8 +21,8 @@ tunnel, no headless browser.
 
 - **Real ACP v1 over stdio.** `initialize`, `session/new`, `session/prompt`, `session/update`,
   `session/request_permission`, `session/set_mode`, `session/set_config_option`, `session/cancel`,
-  `session/close`. JSON-RPC 2.0 framing and stdout purity are owned by the official
-  `agent-client-protocol` SDK, so stderr is the only place logs go.
+  `session/close` (advertised via `sessionCapabilities.close`). JSON-RPC 2.0 framing and stdout
+  purity are owned by the official `agent-client-protocol` SDK, so stderr is the only place logs go.
 - **One-command login.** `museai-acp login` takes a single pasted cookie and verifies it against
   muse.ai before saving. No browser automation, no `agent-browser`, no Node.js.
 - **Two modes.** `local_coding` (default) does all file and shell work on your machine through four
@@ -38,7 +39,8 @@ tunnel, no headless browser.
 - **Offline mock upstream.** `--mock` gives you a scripted four-step tool loop with a real file
   created and a real command run — no account, no network, no quota. That is what the whole CI
   matrix and the recorded E2E run below use.
-- **Slash commands.** `/mode`, `/status`, `/clear-pool`, `/help`.
+- **Slash commands & cleanup.** `/mode`, `/status`, `/clear-pool`, `/help`, plus the
+  `museai-acp cleanup` CLI command (`--all`, `--dry-run`, `--min-age`) and startup orphan sweep.
 
 ## Install
 
@@ -122,17 +124,27 @@ The full table, plus the security model and the risks section, is in the
 | Gate | Result |
 | :--- | :--- |
 | `ruff check .` | clean |
-| `pytest` | **242 passed, 1 skipped** (the skip is a POSIX-only assertion) |
+| `pytest` | **356 passed, 1 skipped** (the skip is a POSIX-only assertion) |
 | `museai-acp --selftest` | **`ok: true` — 11 pass, 0 fail, 0 skip**, with a real account |
-| `scripts/e2e_codeg_browser.py` | 37 passed, 0 failed (CI: 28 passed / 1 skipped — no Codeg transcript there) |
+| `scripts/e2e_codeg_browser.py` | **120 passed, 0 failed, 8 skipped** (includes FIFO `first_chunk_idx < first_tool_idx` check) |
+| **Live v0.1.7 regression** | **PASS** — `/status` in 0.84 s (down from 17.4 s under warm-pool concurrency), strict FIFO `agent_message_chunk` before `tool_call`, 0 leaked scratch threads on close/exit |
 | Login flow E2E against a local muse.ai stand-in | 19 checks pass — paste, verify, save, whoami, reject bad cookie, logout |
 | **Live muse.ai conversation** | **PASS** — gateway connected in 0.9 s, first token in 3.3 s, exact reply received |
 | **Live muse.ai tool loop** | **PASS** — 1 permission prompt, `edit_file` + `read_file`, real file written and read back, `end_turn` in 9.8 s |
 | **`cloud_muse` capabilities** | **PASS** — browsing (fetched a real page), Goals/Tasks, Muse Mail (named its real subcommands), image generation (~21 s) |
 | **Warm-pool benchmark** | 3 cold + 3 warm turns: 1.8–3.8 s vs 3.3–3.5 s first token, **1.17×** median |
-| **npm package** | `npm install -g` end to end in a throwaway prefix: downloads, unpacks, `--version` and `--selftest` both pass |
-| `uv build` | `museai_acp-0.1.6-py3-none-any.whl` + `sdist` |
+| **npm package** | `npm install -g` end to end in a throwaway prefix: downloads, verifies checksum/size, unpacks, `--version` and `--selftest` both pass |
+| `uv build` | `museai_acp-0.1.7-py3-none-any.whl` + `sdist` |
 | Live Codeg UI E2E (`--mock`) | 4 scenarios pass — see [`E2E_TEST_REPORT.md`](E2E_TEST_REPORT.md) |
+
+### Fixed in v0.1.7 — reliability, security, session lifecycle, and installer hardening
+
+- **Transport & concurrency**: narrowed `_request_lock` to individual RPC sends (`_rpc`) instead of holding across the 240 s poll loop; added 1-time WebSocket auto-reconnect on disconnect; prevented duplicate text/tool emission when upstream rewrites a draft (`SendResult.rewritten`).
+- **Session lifecycle & orphan cleanup**: advertised `sessionCapabilities.close`; fixed `aclose()` thread cleanup even when `warm_pool` is disabled and awaited pending cleanup tasks; added startup orphan sweep (`sweep_orphans`) and `museai-acp cleanup` (`--all`, `--dry-run`, `--min-age`); added 1500 ms Windows graceful exit window in `npm/bin/museai-acp.js`.
+- **Warm pool stability**: halt refill immediately on `AuthRequired`; added exponential backoff and 5-failure circuit breaker; delete failed warmup threads; wired `warm_pool_idle_ttl_sec` and `warm_pool_ready_timeout_sec`.
+- **ACP streaming & prompt alignment**: FIFO `asyncio.Queue` ensures `agent_message_chunk` notifications drain strictly before `ToolCallStart`/`PromptResponse`; added mid-session mode/approval transition system prompt; strict `set_config_option` validation (`-32602`); cancellation propagation to `run_shell`; gentle hint for short colon-ending zero-tool replies.
+- **Security & parser**: removed `env`/`printenv` from auto-approve whitelist; blocked `%VAR%`, `^`, absolute/`~`/`..`/external-symlink path escapes in read-only shell commands and `git -C/-c/--git-dir/--work-tree`; scoped `run_shell` `allow_always` by command head; atomic `edit_file()`; case-insensitive `<muse_tool>` parsing, JSON-string-aware `</muse_tool>` matching, and oversized-tag discard guard.
+- **npm installer & release CI**: added `.install.lock` serialization, atomic staging directory replacement, and `.sha256` sidecar download/verification (`MUSEAI_ACP_REQUIRE_SHA256=1`), with CI now uploading `.tar.gz.sha256` alongside every platform tarball.
 
 ### Fixed in v0.1.6 — the npm install no longer depends on postinstall
 
@@ -303,9 +315,10 @@ is ASCII.
   does not need editing for every release.
 
 If you already installed v0.1.0 and ran `print-codeg-config`, that config would not have registered —
-use v0.1.6. The ACP server, transport, pool, parser, tools and security layers are unchanged since
-v0.1.0; what changed is the CLI and the packaging: the config generator (v0.1.1), login (v0.1.2), proxy
-support (v0.1.3), the npm distribution (v0.1.4) and a resumable binary download (v0.1.6).
+use v0.1.7. Prior cuts focused on the CLI and packaging — the config generator (v0.1.1), login
+(v0.1.2), proxy support (v0.1.3), the npm distribution (v0.1.4), and resumable/postinstall-independent
+downloads (v0.1.5–v0.1.6) — while **v0.1.7** is the major reliability, security, session-lifecycle,
+and installer hardening release across all core layers.
 
 ## Known limitations
 

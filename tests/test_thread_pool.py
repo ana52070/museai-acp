@@ -284,10 +284,10 @@ async def test_failed_warmup_is_counted_not_fatal(config: Config):
     pool = WarmThreadPool(upstream, config)
 
     await pool.start()
-    # The thread still exists and is usable, so it is parked as ready even
-    # though its warm-up message errored.
-    warmed = await _wait_until(lambda: pool.stats().ready == 1, timeout=5)
-    assert warmed
+    assert await _wait_until(lambda: pool.stats().failures >= 1)
+    assert pool.stats().ready == 0
+    assert upstream.deleted == upstream.created
+    assert pool.owned_thread_ids() == []
 
     await pool.aclose()
     await upstream.aclose()
@@ -353,3 +353,139 @@ async def test_stats_describe_is_readable(config: Config):
 
     await pool.aclose()
     await upstream.aclose()
+
+
+@pytest.mark.parametrize("stage", ["create", "send"])
+async def test_auth_required_halts_immediately(config, stage):
+    from museai_acp.transport import AuthRequired
+
+    class Unauthorized(RecordingUpstream):
+        attempts = 0
+
+        async def create_thread(self, title):
+            if stage == "create":
+                self.attempts += 1
+                raise AuthRequired("login required")
+            return await super().create_thread(title)
+
+        async def send(self, thread_id, text, on_chunk=None, cancel=None):
+            self.attempts += 1
+            raise AuthRequired("login required")
+
+    upstream = Unauthorized(config)
+    pool = WarmThreadPool(upstream, config)
+    try:
+        await pool.start()
+        assert await _wait_until(lambda: pool.stats().failures > 0)
+        await asyncio.sleep(0.05)
+        assert upstream.attempts == 1
+        assert "halted=" in pool.stats().describe()
+        assert not pool.owned_thread_ids()
+        await pool.clear()
+        assert await _wait_until(lambda: upstream.attempts == 2)
+    finally:
+        await pool.aclose()
+
+
+async def test_failures_back_off_then_open_circuit(config, monkeypatch):
+    delays = []
+    real_sleep = asyncio.sleep
+
+    async def record_sleep(delay):
+        if asyncio.current_task().get_name() == "museai-warm-pool":
+            delays.append(delay)
+        await real_sleep(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", record_sleep)
+
+    class Broken(RecordingUpstream):
+        def __init__(self, config):
+            super().__init__(config)
+            self.attempts = 0
+
+        async def create_thread(self, title):
+            self.attempts += 1
+            raise RuntimeError("offline")
+
+    upstream = Broken(config)
+    pool = WarmThreadPool(upstream, config)
+    pool._backoff_base_sec = 0.01
+    pool._max_consecutive_failures = 3
+    try:
+        await pool.start()
+        assert await _wait_until(lambda: pool.stats().failures >= 3)
+        await asyncio.sleep(0.05)
+        assert upstream.attempts == 3
+        assert delays == [0.01, 0.02]
+        assert "circuit open after 3" in pool.stats().describe()
+    finally:
+        await pool.aclose()
+
+
+async def test_warmup_timeout_deletes_thread(config):
+    class Hanging(RecordingUpstream):
+        async def send(self, thread_id, text, on_chunk=None, cancel=None):
+            await asyncio.Event().wait()
+
+    config.warm_pool_ready_timeout_sec = 0.01
+    upstream = Hanging(config)
+    pool = WarmThreadPool(upstream, config)
+    try:
+        await pool.start()
+        assert await _wait_until(lambda: pool.stats().failures >= 1)
+        assert upstream.deleted == upstream.created
+        assert not pool.owned_thread_ids()
+        assert pool.stats().ready == 0
+    finally:
+        await pool.aclose()
+
+
+@pytest.mark.parametrize("periodic", [False, True])
+async def test_expired_ready_threads_are_deleted(config, periodic):
+    import time
+
+    config.warm_pool_idle_ttl_sec = 0.1
+    upstream = RecordingUpstream(config)
+    upstream._think_delay = 0
+    pool = WarmThreadPool(upstream, config)
+    try:
+        await pool.start()
+        assert await _wait_until(lambda: pool.stats().ready == 1)
+        expired = pool._ready[0]
+        expired.created_at = time.time() - 10
+        if periodic:
+            assert await _wait_until(lambda: expired.thread_id in upstream.deleted, timeout=2)
+        else:
+            assert await pool.acquire() is None
+            assert expired.thread_id in upstream.deleted
+        assert await _wait_until(lambda: pool.stats().ready == 1)
+    finally:
+        await pool.aclose()
+
+
+async def test_sweep_orphans_preserves_owned_recent_and_unknown_age(config):
+    import time
+
+    config.warm_pool_size = 0
+    upstream = RecordingUpstream(config)
+    old = await upstream.create_thread("museai-acp scratch old")
+    owned = await upstream.create_thread("museai-acp scratch owned")
+    recent = await upstream.create_thread("museai-acp scratch recent")
+    unknown = await upstream.create_thread("museai-acp scratch unknown")
+    unrelated = await upstream.create_thread("personal")
+    upstream._threads[old].created_at = time.time() - 1000
+    upstream._threads[old].updated_at = time.time() - 1000
+    upstream._threads[owned].created_at = time.time() - 1000
+    upstream._threads[owned].updated_at = time.time() - 1000
+    upstream._threads[unknown].created_at = 0
+    upstream._threads[unknown].updated_at = 0
+    pool = WarmThreadPool(upstream, config)
+    pool.register_external(owned)
+    try:
+        assert await pool.sweep_orphans(min_age_sec=600) == (1, 0)
+        assert upstream.deleted == [old]
+        assert {owned, recent, unknown, unrelated} <= upstream._threads.keys()
+        assert await pool.sweep_orphans(min_age_sec=0) == (2, 0)
+        assert owned in upstream._threads
+    finally:
+        await pool.aclose()

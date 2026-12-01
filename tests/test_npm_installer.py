@@ -19,6 +19,7 @@ nothing meaningful to assert without it.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -58,7 +59,15 @@ def _tarball(exe_name: str) -> bytes:
     return buf.getvalue()
 
 
-def _run_installer(body: bytes, exe_name: str, tmp_path: Path) -> tuple[int, str, dict]:
+def _run_installer(
+    body: bytes,
+    exe_name: str,
+    tmp_path: Path,
+    *,
+    checksum: bytes | None = None,
+    require_sha256: bool = False,
+    drops: int = DROPS,
+) -> tuple[int, str, dict]:
     """Serve `body` with deliberate mid-transfer failures; return the outcome."""
     state = {"requests": 0, "drops": 0, "ranges": []}
 
@@ -69,6 +78,13 @@ def _run_installer(body: bytes, exe_name: str, tmp_path: Path) -> tuple[int, str
             pass
 
         def do_GET(self):
+            if self.path.endswith(".sha256"):
+                self.send_response(404 if checksum is None else 200)
+                self.send_header("Content-Length", str(len(checksum or b"")))
+                self.end_headers()
+                if checksum is not None:
+                    self.wfile.write(checksum)
+                return
             state["requests"] += 1
             rng = self.headers.get("range")
             state["ranges"].append(rng)
@@ -87,7 +103,7 @@ def _run_installer(body: bytes, exe_name: str, tmp_path: Path) -> tuple[int, str
             self.send_header("Content-Length", str(len(chunk)))
             self.end_headers()
 
-            if state["drops"] < DROPS:
+            if state["drops"] < drops:
                 state["drops"] += 1
                 self.wfile.write(chunk[:DROP_AFTER])
                 self.wfile.flush()
@@ -115,6 +131,7 @@ def _run_installer(body: bytes, exe_name: str, tmp_path: Path) -> tuple[int, str
     env["MUSEAI_ACP_RELEASE_BASE"] = f"http://127.0.0.1:{port}"
     env["MUSEAI_ACP_DEBUG"] = "1"
     env.pop("MUSEAI_ACP_SKIP_DOWNLOAD", None)
+    env["MUSEAI_ACP_REQUIRE_SHA256"] = "1" if require_sha256 else "0"
 
     try:
         proc = subprocess.run(
@@ -176,6 +193,11 @@ def test_postinstall_restarts_cleanly_when_the_server_ignores_range(tmp_path: Pa
             pass
 
         def do_GET(self):
+            if self.path.endswith(".sha256"):
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             state["requests"] += 1
             # Always answer the whole body with 200, ignoring any Range header.
             self.send_response(200)
@@ -229,3 +251,49 @@ def test_postinstall_restarts_cleanly_when_the_server_ignores_range(tmp_path: Pa
     assert installed.read_bytes() == PAYLOAD, (
         f"a host that ignores Range produced a corrupt file:\n{output}"
     )
+
+
+@pytest.mark.parametrize("checksum_kind", ["correct", "tampered", "missing", "invalid"])
+def test_postinstall_verifies_sha256(tmp_path: Path, checksum_kind: str) -> None:
+    """校验失败必须阻止发布二进制，并清理下载文件、staging 和锁。"""
+    exe_name = "museai-acp.exe" if sys.platform == "win32" else "museai-acp"
+    body = _tarball(exe_name)
+    checksum = {
+        "correct": f"{hashlib.sha256(body).hexdigest().upper()}  binary.tar.gz\n".encode(),
+        "tampered": b"0" * 64 + b"  binary.tar.gz\n",
+        "missing": None,
+        "invalid": b"invalid checksum\n",
+    }[checksum_kind]
+    code, output, state = _run_installer(
+        body, exe_name, tmp_path, checksum=checksum, require_sha256=True, drops=0
+    )
+    installed = state["installed"]
+    if checksum_kind == "correct":
+        assert code == 0, output
+        assert installed.read_bytes() == PAYLOAD, output
+    else:
+        assert not installed.exists(), output
+        assert "checksum" in output.lower(), output
+        if checksum_kind == "tampered":
+            assert "checksum mismatch" in output.lower(), output
+    pkg = tmp_path / "museai-acp"
+    assert not list(pkg.glob(".download-*"))
+    assert not list((pkg / "lib").glob(".bin-staging-*"))
+    assert not (pkg / ".install.lock").exists()
+
+
+def test_failed_extraction_does_not_publish_partial_directory(tmp_path: Path) -> None:
+    """压缩包缺少可执行文件时，staging 中的支持文件不得进入 lib/bin。"""
+    exe_name = "museai-acp.exe" if sys.platform == "win32" else "museai-acp"
+    body = _tarball("_internal/support.dat")
+    checksum = hashlib.sha256(body).hexdigest().encode()
+    _, output, state = _run_installer(
+        body, exe_name, tmp_path, checksum=checksum, drops=0
+    )
+    assert "expected executable" in output, output
+    assert not state["installed"].exists()
+    pkg = tmp_path / "museai-acp"
+    assert list((pkg / "lib" / "bin").iterdir()) == []
+    assert not list((pkg / "lib").glob(".bin-staging-*"))
+    assert not list(pkg.glob(".download-*"))
+    assert not (pkg / ".install.lock").exists()

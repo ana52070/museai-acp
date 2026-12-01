@@ -12,10 +12,9 @@ Two kinds of check live here:
 2. **Codeg transcript assertions** — if Codeg has already run a session against
    the adapter, its ACP transcript is on disk at
    ``%APPDATA%\\app.codeg\\acp-transcripts\\<agent>\\<session>.jsonl``. Point
-   ``--transcript`` at one and the script asserts the wire-level properties the
-   report claims: streaming chunks, no leaked tool tags, tool cards in order, a
-   diff content block on the edit, permissions before side effects, and a clean
-   ``turn_end``.
+   ``--transcript`` at one to check a clean ``turn_end``, no leaked tool tags,
+   and valid tool cards. Demo prompts mentioning ``demo.py`` (or
+   ``--strict-demo``) additionally require multiple chunks, tools and a diff.
 
 Usage::
 
@@ -269,6 +268,23 @@ def scenario_tool_loop(report: Report) -> None:
         )
 
         calls = list(updates_of(client, "tool_call"))
+        first_chunk_idx = next(
+            (i for i, u in enumerate(client.updates)
+             if u.get("sessionUpdate") == "agent_message_chunk"),
+            None,
+        )
+        first_tool_idx = next(
+            (i for i, u in enumerate(client.updates)
+             if u.get("sessionUpdate") == "tool_call"),
+            None,
+        )
+        report.check(
+            "first text chunk precedes first tool call",
+            first_chunk_idx is not None
+            and first_tool_idx is not None
+            and first_chunk_idx < first_tool_idx,
+            f"first_chunk_idx={first_chunk_idx}, first_tool_idx={first_tool_idx}",
+        )
         names = [c.get("name") for c in calls]
         report.check(
             "three tool calls in order",
@@ -437,7 +453,9 @@ def scenario_slash(report: Report) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def scenario_transcript(report: Report, path: Path) -> None:
+def scenario_transcript(
+    report: Report, path: Path, strict_demo: bool = False, explicit: bool = False,
+) -> None:
     print(f"\n== scenario 4: Codeg transcript {path.name} ==")
     if not path.exists():
         report.add("transcript present", SKIP, str(path))
@@ -463,21 +481,41 @@ def scenario_transcript(report: Report, path: Path) -> None:
     prompts = [ln["p"] for ln in lines if ln.get("k") == "prompt"]
 
     report.check("transcript has a prompt", bool(prompts), f"{len(prompts)} prompt(s)")
-    report.check("transcript has a turn_end", bool(turns), str(turns[-1]) if turns else "none")
-    report.check(
-        "turn ended with end_turn",
-        bool(turns) and turns[-1].get("stopReason") == "end_turn",
-        str(turns[-1].get("stopReason")) if turns else "",
-    )
+    if not turns:
+        age = time.time() - path.stat().st_mtime
+        if age < 60:
+            report.add(
+                "transcript has a turn_end",
+                SKIP,
+                f"session still active (modified {age:.1f}s ago)",
+            )
+            return
+        if explicit or strict_demo:
+            report.add(
+                "transcript has a turn_end",
+                FAIL,
+                f"session has no turn_end after {age:.1f}s without updates",
+            )
+            return
+        report.add(
+            "transcript has a turn_end",
+            SKIP,
+            "incomplete host session without turn_end (aborted/cancelled)",
+        )
+    else:
+        report.check("transcript has a turn_end", bool(turns), str(turns[-1]))
+        report.check(
+            "every turn ended with end_turn or cancelled",
+            all(turn.get("stopReason") in {"end_turn", "cancelled"} for turn in turns),
+            str([turn.get("stopReason") for turn in turns]),
+        )
 
     chunks = [u for u in updates if u.get("sessionUpdate") == "agent_message_chunk"]
-    report.check("assistant text arrives in multiple chunks", len(chunks) >= 3, f"{len(chunks)} chunks")
 
     text = "".join((u.get("content") or {}).get("text", "") for u in chunks)
     report.check("no <muse_tool> tag leaked", "<muse_tool" not in text and "</muse_tool>" not in text)
 
     starts = [u for u in updates if u.get("sessionUpdate") == "tool_call"]
-    report.check("tool cards emitted", len(starts) >= 3, str([s.get("name") for s in starts]))
     report.check(
         "every tool card is titled and typed",
         all(s.get("title") and s.get("kind") for s in starts),
@@ -487,14 +525,28 @@ def scenario_transcript(report: Report, path: Path) -> None:
         len({s.get("toolCallId") for s in starts}) == len(starts),
     )
 
-    diffs = [
-        block
-        for u in updates
-        if u.get("sessionUpdate") == "tool_call_update"
-        for block in (u.get("content") or [])
-        if block.get("type") == "diff"
-    ]
-    report.check("edit produced a diff content block", bool(diffs), str(diffs[:1])[:100])
+    first_prompt = prompts[0]
+    if isinstance(first_prompt, dict):
+        first_prompt = first_prompt.get("prompt", [])
+    if isinstance(first_prompt, str):
+        prompt_text = first_prompt
+    else:
+        prompt_text = "".join(
+            block.get("text", "") for block in first_prompt if block.get("type") == "text"
+        )
+    if strict_demo or "demo.py" in prompt_text:
+        report.check(
+            "assistant text arrives in multiple chunks", len(chunks) >= 3, f"{len(chunks)} chunks"
+        )
+        report.check("tool cards emitted", len(starts) >= 3, str([s.get("name") for s in starts]))
+        diffs = [
+            block
+            for u in updates
+            if u.get("sessionUpdate") == "tool_call_update"
+            for block in (u.get("content") or [])
+            if block.get("type") == "diff"
+        ]
+        report.check("edit produced a diff content block", bool(diffs), str(diffs[:1])[:100])
 
 
 # --------------------------------------------------------------------------- #
@@ -521,6 +573,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Codeg ACP transcript to assert on (repeatable). Defaults to any found on this host.",
     )
     parser.add_argument(
+        "--strict-demo",
+        action="store_true",
+        help="require demo streaming, tool calls and a diff in every prompted transcript",
+    )
+    parser.add_argument(
         "--skip-stdio",
         action="store_true",
         help="only assert on transcripts, do not spawn the adapter",
@@ -541,7 +598,9 @@ def main(argv: list[str] | None = None) -> int:
     transcripts = args.transcript if args.transcript is not None else default_transcripts()
     if transcripts:
         for path in transcripts:
-            scenario_transcript(report, path)
+            scenario_transcript(
+                report, path, strict_demo=args.strict_demo, explicit=args.transcript is not None,
+            )
     else:
         report.add("Codeg transcript assertions", SKIP, "no transcript found; run a Codeg session first")
 

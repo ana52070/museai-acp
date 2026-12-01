@@ -151,3 +151,90 @@ def test_selftest_reports_structured_json() -> None:
     names = {check["name"] for check in report["checks"]}
     for expected in ("acp_sdk", "stream_parser", "path_sandbox", "mock_tool_loop"):
         assert expected in names
+
+
+def test_cleanup_help_lists_options():
+    result = run_cli("cleanup", "--help")
+    assert result.returncode == 0
+    for option in ("--all", "--dry-run", "--min-age"):
+        assert option in result.stdout
+
+
+@pytest.mark.parametrize("args, expected", [(["--dry-run"], []), (["--all"], ["old", "new"])])
+def test_cleanup_filters_and_prints_ascii(monkeypatch, capsys, tmp_path, args, expected):
+    from museai_acp import cli, transport
+    from museai_acp.config import Config
+
+    deleted = []
+    closed = []
+
+    class StubTransport:
+        def __init__(self, config):
+            self.started = False
+
+        async def start(self):
+            self.started = True
+
+        async def list_scratch_threads(self):
+            assert self.started
+            return [
+                {"session_id": "old", "title": "旧线程", "created_at_ms": 1,
+                 "updated_at_ms": 1, "status": "idle"},
+                {"session_id": "new", "title": "新线程", "created_at_ms": 10**15,
+                 "updated_at_ms": 10**15, "status": "idle"},
+            ]
+
+        async def close_thread(self, sid):
+            deleted.append(sid)
+            return True
+
+        async def aclose(self):
+            closed.append(True)
+
+    config = Config(tmp_path / "cookies", tmp_path / "tokens", tmp_path / "config")
+    monkeypatch.setattr(cli, "load_config", lambda: config)
+    monkeypatch.setattr(transport, "MuseCliTransport", StubTransport)
+    assert cli.main(["cleanup", *args]) == 0
+    output = capsys.readouterr()
+    assert (output.out + output.err).isascii()
+    assert deleted == expected
+    assert closed == [True]
+    if "--dry-run" in args:
+        assert "old" in output.out and "new" not in output.out
+
+
+@pytest.mark.parametrize("failure", ["start", "delete"])
+def test_cleanup_failures_are_ascii_and_close_transport(monkeypatch, capsys, tmp_path, failure):
+    import logging
+
+    from museai_acp import cli, transport
+    from museai_acp.config import Config
+
+    closed = []
+
+    class StubTransport:
+        def __init__(self, config):
+            pass
+
+        async def start(self):
+            if failure == "start":
+                raise transport.AuthRequired("\u767b\u5f55\u5931\u8d25")
+
+        async def list_scratch_threads(self):
+            return [{"session_id": "old", "title": "", "created_at_ms": 1,
+                     "updated_at_ms": 1, "status": "idle"}]
+
+        async def close_thread(self, sid):
+            logging.getLogger("museai_acp.transport").warning("\u5220\u9664\u5931\u8d25")
+            return False
+
+        async def aclose(self):
+            closed.append(True)
+
+    config = Config(tmp_path / "cookies", tmp_path / "tokens", tmp_path / "config")
+    monkeypatch.setattr(cli, "load_config", lambda: config)
+    monkeypatch.setattr(transport, "MuseCliTransport", StubTransport)
+    assert cli.main(["cleanup", "--all"]) == 1
+    output = capsys.readouterr()
+    assert (output.out + output.err).isascii()
+    assert closed == [True]

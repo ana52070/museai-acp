@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tarfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -85,6 +86,11 @@ def test_launcher_downloads_the_binary_when_postinstall_never_ran(tmp_path: Path
             pass
 
         def do_GET(self):
+            if self.path.endswith(".sha256"):
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             state["requests"] += 1
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
@@ -175,3 +181,146 @@ def test_launcher_does_not_download_when_the_binary_is_present(tmp_path: Path) -
         "the launcher hit the network even though the binary was present"
     )
     assert "downloading it now" not in (proc.stdout + proc.stderr)
+
+
+@pytest.mark.parametrize("scenario", ["graceful", "timeout", "posix"])
+def test_launcher_signal_cleanup_window(scenario: str) -> None:
+    """受控时钟验证宽限期、只终止一次和退出时取消定时器。"""
+    harness = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const { EventEmitter } = require('node:events');
+const scenario = process.argv[2];
+const child = new EventEmitter();
+Object.assign(child, { exitCode: null, signalCode: null, killed: false });
+const kills = [];
+child.kill = (sig) => { kills.push(sig); child.killed = true; };
+const fakeProcess = new EventEmitter();
+Object.assign(fakeProcess, {
+  platform: scenario === 'posix' ? 'linux' : 'win32',
+  argv: ['node', 'launcher'], stderr: { write() {} },
+  exit() {}, kill() {}, pid: 123,
+});
+let timer, cleared = false;
+vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {
+  __dirname: require('node:path').dirname(process.argv[1]),
+  process: fakeProcess,
+  require(name) {
+    if (name === 'node:child_process') return { spawn: () => child };
+    if (name === 'node:fs') return {
+      existsSync: () => true, accessSync() {}, constants: { X_OK: 1 },
+    };
+    return require(name);
+  },
+  setTimeout(callback, ms) {
+    assert.equal(ms, 1500);
+    assert.equal(timer, undefined);
+    timer = callback;
+    return 1;
+  },
+  clearTimeout() { cleared = true; },
+});
+setImmediate(() => {
+  fakeProcess.emit('SIGTERM');
+  fakeProcess.emit('SIGINT');
+  if (scenario === 'posix') {
+    assert.deepEqual(kills, ['SIGTERM']);
+    return;
+  }
+  assert.deepEqual(kills, []);
+  assert.equal(typeof timer, 'function');
+  if (scenario === 'graceful') {
+    child.exitCode = 0;
+    child.emit('exit', 0, null);
+    assert.equal(cleared, true);
+    timer();
+    assert.deepEqual(kills, []);
+  } else {
+    timer();
+    assert.deepEqual(kills, [undefined]);
+    child.exitCode = 1;
+    child.emit('exit', 1, null);
+    assert.equal(cleared, true);
+  }
+});
+"""
+    proc = subprocess.run(
+        [NODE, "-e", harness, str(LAUNCHER), scenario],
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize("stale_lock", [False, True])
+def test_concurrent_launchers_download_only_once(tmp_path: Path, stale_lock: bool) -> None:
+    """两个真实冷启进程共享安装结果，压缩包只请求一次。"""
+    exe_name = "museai-acp.exe" if sys.platform == "win32" else "museai-acp"
+    script = (
+        (Path(os.environ["SYSTEMROOT"]) / "System32" / "cmd.exe").read_bytes()
+        if sys.platform == "win32"
+        else b"#!/bin/sh\necho LAUNCHER_RAN\n"
+    )
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        info = tarfile.TarInfo(exe_name)
+        info.size = len(script)
+        info.mode = 0o755
+        tar.addfile(info, io.BytesIO(script))
+    body = buf.getvalue()
+    state = {"tarball_gets": 0}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path.endswith(".sha256"):
+                self.send_response(404)
+                self.end_headers()
+                return
+            state["tarball_gets"] += 1
+            time.sleep(0.3)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    pkg = _prepare_pkg(tmp_path)
+    if stale_lock:
+        lock = pkg / ".install.lock"
+        expired = time.time() - 360
+        lock.write_text(json.dumps({"pid": 99999999, "ts": int(expired * 1000)}))
+        os.utime(lock, (expired, expired))
+    env = dict(os.environ)
+    env["MUSEAI_ACP_RELEASE_BASE"] = f"http://127.0.0.1:{server.server_address[1]}"
+    env["MUSEAI_ACP_REQUIRE_SHA256"] = "0"
+    env.pop("MUSEAI_ACP_SKIP_DOWNLOAD", None)
+    args = ["/d", "/c", "echo LAUNCHER_RAN"] if sys.platform == "win32" else []
+    processes = []
+    try:
+        for _ in range(2):
+            processes.append(subprocess.Popen(
+                [NODE, str(pkg / "bin" / "museai-acp.js"), *args],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, env=env,
+            ))
+        for proc in processes:
+            stdout, stderr = proc.communicate(timeout=60)
+            assert proc.returncode == 0, stdout + stderr
+            assert "LAUNCHER_RAN" in stdout, stdout + stderr
+        assert state["tarball_gets"] == 1
+        assert not (pkg / ".install.lock").exists()
+        assert not list(pkg.glob(".download-*"))
+        assert not list((pkg / "lib").glob(".bin-staging-*"))
+    finally:
+        for proc in processes:
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=5)
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

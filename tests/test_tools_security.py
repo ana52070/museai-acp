@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -202,6 +204,102 @@ def test_find_with_delete_is_blocked():
 
 def test_env_with_assignment_is_blocked():
     assert classify_command("env SECRET=1 python").allowed is False
+
+
+@pytest.mark.parametrize("command", [
+    "env", "env SECRET", "printenv", "printenv SECRET",
+    "cat ../x", "cat /etc/passwd", "cat C:/Users/a/cookies.txt",
+    r"type C:\a\cookies.txt", r"type %USERPROFILE%\.config\muse-cli\cookies.txt",
+    "cat ~/.config/muse-cli/cookies.txt", "grep secret ../a", "ls /",
+    "dir C:\\", r"head -n 5 ..\secret.txt", "cat ^/etc/passwd",
+    "git -C .. status", "git --git-dir=../.git log", "git -c core.pager=sh diff",
+    "git diff --work-tree=../other", "git status -cfoo=bar",
+    "cat --file=../secret", "dir /..", "cat a/../b",
+])
+def test_unsafe_reads_need_approval(command: str):
+    assert classify_command(command).allowed is False
+
+
+def test_command_policy_resolves_symlinks(workspace: Path, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("policy-outside") / "secret"
+    outside.write_text("secret", encoding="utf-8")
+    try:
+        (workspace / "escape-link").symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("当前环境无法创建符号链接")
+    assert not classify_command("cat escape-link", cwd=workspace).allowed
+    assert not should_auto_approve(
+        "run_shell", mode=ApprovalMode.ASK, command="cat escape-link", cwd=workspace
+    )
+    assert classify_command("cat escape-link", cwd=workspace, allow_outside=True).allowed
+
+
+def test_command_policy_preserves_patterns(workspace: Path):
+    for command in ("cat README.md", "find . -name '*.py'", "grep -r print src", "ls -la"):
+        assert classify_command(command, cwd=workspace).allowed
+
+
+def test_allow_outside_and_denial_context(workspace: Path):
+    from museai_acp.security import describe_denial
+
+    assert classify_command("cat ../x", cwd=workspace, allow_outside=True).allowed
+    assert should_auto_approve("run_shell", mode=ApprovalMode.ASK,
+                               command="cat ../x", cwd=workspace, allow_outside=True)
+    assert describe_denial("run_shell", mode=ApprovalMode.ASK,
+                           command="cat ../x", cwd=workspace) == "path argument is outside workspace"
+
+
+def test_failed_atomic_replace_preserves_original_and_cleans_temp(workspace: Path, monkeypatch):
+    def fail_replace(source, target):
+        raise OSError("模拟替换失败")
+
+    monkeypatch.setattr("museai_acp.tools.os.replace", fail_replace)
+    result = edit_file(str(workspace), "README.md", "# demo", "# changed")
+    assert not result.ok
+    assert (workspace / "README.md").read_text(encoding="utf-8") == "# demo\n"
+    assert not list(workspace.glob(".edit-*"))
+
+
+def test_shell_drains_both_large_output_pipes(workspace: Path):
+    command = (f'"{sys.executable}" -c "import sys; '
+               "sys.stdout.write('OUT' * 100000); sys.stdout.flush(); "
+               "sys.stderr.write('ERR' * 100000); sys.stderr.flush()\"")
+    result = run_shell(str(workspace), command, timeout_sec=5)
+    assert result.ok
+    assert "OUT" in result.output
+    assert "ERR" in result.output
+
+
+@pytest.mark.parametrize(("command", "expected"), [
+    ("", None), ("   ", None), ('"unterminated', None),
+    ('"C:\\Program Files\\Git\\bin\\GIT" status', "git"),
+    ("/usr/bin/CAT a", "cat"), ("git status", "git"),
+])
+def test_command_head(command, expected):
+    from museai_acp.security import command_head
+
+    assert command_head(command) == expected
+
+
+@pytest.mark.parametrize("via_dispatch", [False, True])
+def test_shell_cancellation(workspace: Path, via_dispatch: bool):
+    event = threading.Event()
+    timer = threading.Timer(0.2, event.set)
+    command = f'"{sys.executable}" -c "import time; print(123, flush=True); time.sleep(30)"'
+    started = time.monotonic()
+    timer.start()
+    try:
+        if via_dispatch:
+            result = dispatch_tool(str(workspace), "run_shell", {"command": command},
+                                   cancel_event=event)
+        else:
+            result = run_shell(str(workspace), command, cancel_event=event)
+    finally:
+        timer.cancel()
+    assert time.monotonic() - started < 3
+    assert result.ok is False
+    assert result.meta["cancelled"] is True
+    assert "123" in result.output
 
 
 def test_has_shell_metacharacters_detection():

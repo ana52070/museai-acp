@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from museai_acp.parser import (
@@ -308,3 +310,60 @@ def test_text_after_tool_tag_is_emitted():
     events = parser.feed('<muse_tool name="a">{}</muse_tool>and then some text')
     events += parser.flush()
     assert _texts(events) == "and then some text"
+
+
+def test_uppercase_tags_stream_correctly():
+    parser = ToolCallParser()
+    events = []
+    for char in '<MUSE_TOOL name="read_file">{"path": "a.py"}</MUSE_TOOL>':
+        events += parser.feed(char)
+    events += parser.flush()
+    assert _calls(events)[0].arguments == {"path": "a.py"}
+    assert _texts(events) == ""
+
+
+def test_closing_tag_inside_json_string_across_chunks():
+    payload = {"new_text": 'before " </muse_tool> \\ after </MUSE_TOOL >'}
+    source = '<muse_tool name="edit_file">' + json.dumps(payload) + '</muse_tool>AFTER'
+    for size in (1, 3, 11, len(source)):
+        parser = ToolCallParser()
+        events = []
+        for offset in range(0, len(source), size):
+            events += parser.feed(source[offset:offset + size])
+        events += parser.flush()
+        assert len(_calls(events)) == 1
+        assert _calls(events)[0].arguments == payload
+        assert _texts(events) == "AFTER"
+
+
+def test_oversized_tag_does_not_leak_remaining_json():
+    parser = ToolCallParser()
+    events = parser.feed('<muse_tool name="edit_file">{"new_text":"' + 'x' * (1 << 20))
+    events += parser.feed('RESIDUAL </muse_tool> STILL_IN_STRING"}</muse_')
+    events += parser.feed('tool>AFTER_TEXT')
+    events += parser.flush()
+    assert len([e for e in events if isinstance(e, ToolParseError)]) == 1
+    assert _texts(events) == "AFTER_TEXT"
+    assert not parser.pending
+
+
+def test_complete_oversized_tag_is_rejected():
+    events = parse_all('<muse_tool name="edit_file">{"text":"' + '汉' * (1 << 19)
+                       + '"}</muse_tool>AFTER')
+    assert len([e for e in events if isinstance(e, ToolParseError)]) == 1
+    assert _calls(events) == []
+    assert _texts(events) == "AFTER"
+
+
+def test_unterminated_json_string_does_not_accept_embedded_closing_tag():
+    events = parse_all('<muse_tool name="edit_file">{"text":"inside </muse_tool>')
+    errors = [e for e in events if isinstance(e, ToolParseError)]
+    assert len(errors) == 1
+    assert "truncated" in errors[0].message
+    assert _texts(events) == ""
+
+
+def test_non_json_with_quote_still_closes():
+    events = parse_all('<muse_tool name="edit_file">broken "text</muse_tool>AFTER')
+    assert len([e for e in events if isinstance(e, ToolParseError)]) == 1
+    assert _texts(events) == "AFTER"

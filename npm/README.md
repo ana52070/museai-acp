@@ -2,12 +2,17 @@
 
 [![CI](https://github.com/ana52070/museai-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/ana52070/museai-acp/actions/workflows/ci.yml)
 [![Release](https://github.com/ana52070/museai-acp/actions/workflows/release.yml/badge.svg)](https://github.com/ana52070/museai-acp/actions/workflows/release.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/ana52070/museai-acp/blob/main/LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://github.com/ana52070/museai-acp/blob/main/pyproject.toml)
 
 **An ACP (Agent Client Protocol) adapter that puts your own [muse.ai](https://muse.ai) personal agent inside [Codeg](https://github.com/spacering-net/codeg) and [Zed](https://zed.dev/acp) — no public tunnel, no headless browser, one process.**
 
-`museai-acp` reuses [nikships/muse-cli](https://github.com/nikships/muse-cli)'s Noise-XX WebSocket transport, borrows the warm-thread idea from [www222fff/muse2api](https://github.com/www222fff/muse2api), and speaks ACP v1 over stdio. You get near-instant turns (a pre-warmed thread answers in ~5s instead of 20–40s) while spending *your own* muse.ai quota from *your own* account.
+`museai-acp` reuses [nikships/muse-cli](https://github.com/nikships/muse-cli)'s Noise-XX WebSocket transport, borrows the warm-thread idea from [www222fff/muse2api](https://github.com/www222fff/muse2api), and speaks ACP v1 over stdio, while spending *your own* muse.ai quota from *your own* account.
+
+Measured on a real account (Windows 11, proxied, 3 samples each): a cold thread answers its first
+token in **3.3–3.5 s**, a pre-warmed one in **1.8–3.8 s** — a median improvement of **1.17×**. The warm
+pool is worth keeping, but the widely-repeated "20–40 s cold" figure did not hold on this gateway and
+is not claimed here.
 
 > **Not to be confused with [`BrokkAi/muse-acp`](https://github.com/BrokkAi/muse-acp).** That project adapts **Meta Muse Code**, a terminal coding tool. This one adapts **Meta `muse.ai`**, the personal AI agent platform. Different upstream, different auth, different features — the two are unrelated beyond both emitting ACP.
 
@@ -20,7 +25,7 @@ Two modes, switched at any time from the client:
 | Mode | What runs | Local tools | muse.ai cloud abilities |
 | :--- | :--- | :--- | :--- |
 | **`local_coding`** (default) | You talk to the muse.ai agent, but all file and shell work happens **on your machine** through four sandboxed tools | ✅ `list_files`, `read_file`, `edit_file`, `run_shell` | ❌ explicitly forbidden by prompt |
-| **`cloud_muse`** | Pure pass-through: the native container-free cloud agent does the work | ❌ | ✅ browsing, Muse Mail, Goals/Tasks, image & video generation |
+| **`cloud_muse`** | Pure pass-through: the native container-free cloud agent does the work | ❌ | ✅ browsing, Muse Mail, Goals/Tasks, image generation — all four verified live, see below |
 
 Three approval policies:
 
@@ -30,67 +35,80 @@ Three approval policies:
 | `read_only` | auto | auto | refused | refused |
 | `auto` | auto | auto | auto | auto |
 
----
+### What `cloud_muse` can actually do
 
-## Architecture
+Verified on a real account, one prompt per capability:
 
-```mermaid
-flowchart LR
-  subgraph client["ACP client (Codeg / Zed)"]
-    UI[chat UI<br/>tool cards · permission dialog]
-  end
+| Capability | Result | What it demonstrated |
+| :--- | :--- | :--- |
+| Web browsing | ✅ works | Fetched `https://example.com` and returned its `<h1>` text ("Example Domain") |
+| Goals / Tasks | ✅ works | Listed them correctly (the account's lists happened to be empty) |
+| Muse Mail | ✅ works | Named its real interface: `muse-mail` with `mailbox`, `messages`, `attachments`, `threads`, `owners` |
+| Image generation | ✅ works | Completed in ~21 s and offered a follow-up |
 
-  subgraph proc["museai-acp  (single process)"]
-    direction TB
-    ACP["acp_server.py<br/>ACP v1 over stdio<br/>JSON-RPC 2.0"]
-    PIPE["parser.py<br/>streaming &lt;muse_tool&gt; parser"]
-    POOL["thread_pool.py<br/>warm thread pool (0-2)"]
-    SAFE["security.py<br/>realpath sandbox<br/>command whitelist"]
-    TOOLS["tools.py<br/>4 atomic tools<br/>unified diff"]
-    TX["transport.py<br/>min interval · error classes"]
-  end
+Video generation is **not** claimed: it was not tested, and the account used could not confirm it.
 
-  subgraph up["upstream"]
-    GATE["muse-cli gateway<br/>Noise-XX over WSS"]
-    MUSE["muse.ai personal agent<br/>(your account, your quota)"]
-  end
-
-  UI <-->|stdout: JSON-RPC<br/>stderr: logs| ACP
-  ACP --> PIPE
-  ACP --> POOL
-  ACP --> SAFE --> TOOLS
-  POOL --> TX
-  ACP --> TX
-  TX -->|protobuf frames| GATE --> MUSE
-```
-
-### The warm-thread trick
-
-A freshly created muse.ai thread pays a setup cost before its first token. Measured on a real account the gap is modest — 3.3–3.5 s cold against 1.8–3.8 s warm, a 1.17× median — but the warm path also removes the worst-case tail. So on startup `museai-acp` asynchronously creates `MUSEAI_WARM_POOL_SIZE` (default 1, max 2) scratch side chats and sends each one throwaway message. When a client opens a session, it gets a warm thread immediately and the pool refills in the background. Every thread the adapter creates is deleted on `session/close` or process exit, so your real muse.ai conversation list stays clean.
-
-### Why tool tags instead of the cloud sandbox
-
-In `local_coding` mode the muse.ai agent is told, in the system prompt, to express local work as XML tags:
-
-```xml
-<muse_tool name="edit_file">{"path": "hello.py", "old_text": "", "new_text": "print('hi')\n", "create_if_missing": true}</muse_tool>
-```
-
-`parser.py` is a streaming state machine, not a regex: it holds back any suffix that could still become `<muse_tool`, so half-written tags never flash into the chat body, then emits each call as a real `tool_call` update with a unified diff for approval.
+Two caveats that matter in practice: image generation turns are slow (20 s+), so a client with a short
+timeout may give up before the answer lands; and a scratch thread's cleanup can arrive while the
+gateway is still finishing such a turn, which is why `session/close` retries a busy delete instead of
+leaking the thread.
 
 ---
 
 ## Install
 
-Requires **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/).
+**No Python needed.** The npm package downloads a self-contained binary for your platform:
 
 ```bash
-uv tool install museai-acp
+npx museai-acp --version                    # run without a global installation
+npm install -g museai-acp                   # or install it
 ```
 
-[`muse-cli`](https://github.com/nikships/muse-cli) comes in automatically as a library dependency — it
-provides the Noise-XX transport. You do **not** need its command-line tool, and the `muse-cli`
-executable is not used by anything here.
+CI provides four prebuilt platforms:
+
+| Platform | Release identifier |
+| :--- | :--- |
+| Windows x64 | `windows-x86_64` |
+| macOS Intel | `darwin-x86_64` |
+| macOS Apple Silicon | `darwin-aarch64` |
+| Linux x64 | `linux-x86_64` |
+
+Windows ARM64 (`windows-aarch64`) and Linux ARM64 (`linux-aarch64`) currently have no CI
+prebuilt artifacts. Build from source or use the Python/`uv` installation below.
+The installer downloads a ~23 MB tarball, checks its byte count and verifies the `.sha256`
+sidecar when the Release includes one. A process lock serializes concurrent downloads and
+installation to prevent races.
+
+If you would rather use Python (or want to run from source), that path still works:
+
+```bash
+uv tool install git+https://github.com/ana52070/museai-acp@v0.1.7
+```
+
+Requires **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/). Either way,
+[`muse-cli`](https://github.com/nikships/muse-cli) ships as a library dependency for the Noise-XX
+transport; you do **not** need its command-line tool.
+
+### Behind a proxy, or offline
+
+The npm installer honours `npm_config_https_proxy` / `HTTPS_PROXY`, and
+`MUSEAI_ACP_RELEASE_BASE` lets you point it at a mirror instead of GitHub:
+
+```bash
+MUSEAI_ACP_RELEASE_BASE=https://my-mirror.example/museai-acp/v0.1.7 npm install -g museai-acp
+```
+
+The download resumes across dropped connections: a 40 MB body over an unreliable link is fetched in
+retries with a `Range` header rather than restarted from zero, and a truncated file is rejected before
+it is unpacked.
+
+If the download fails — blocked host, no network — the install still succeeds and prints the URL and
+the exact path to drop the binary into. Nothing about a failed download breaks `npm install`.
+
+The binary is **not** delivered only by the postinstall. If npm blocks install scripts — `--ignore-scripts`,
+`--strict-allow-scripts`, or `npx museai-acp`, none of which run it — the launcher downloads the binary
+itself on first run and says so once. That matters because npm's own docs state that a future release
+will block unreviewed install scripts by default.
 
 ### Log in
 
@@ -140,6 +158,18 @@ Input echo is off, and the cookie is never logged, printed, or put in an error m
 > chat client that is the wrong shape. Pasting one cookie needs no browser automation and is verified
 > against the same endpoints, so it is both simpler and stronger.
 
+### CLI commands
+
+| Command | Effect |
+| :--- | :--- |
+| `museai-acp login` | Verify and save a session cookie. |
+| `museai-acp whoami` / `museai-acp logout` | Check or remove the stored login. |
+| `museai-acp cleanup` | Clean up orphaned `museai-acp` temporary conversations in your account; by default, only those older than 600 seconds. |
+| `museai-acp cleanup --dry-run` | Preview the conversations that would be removed. |
+| `museai-acp cleanup --all` | Remove all matching temporary conversations, regardless of age. |
+| `museai-acp print-codeg-config --npx` | Generate Codeg configuration for npm. |
+| `museai-acp --selftest` / `museai-acp --mock` | Run checks or start the offline mock adapter. |
+
 ### Verify
 
 ```bash
@@ -157,7 +187,7 @@ rather than a silent surprise mid-session.
 museai-acp --mock
 ```
 
-The mock upstream drives the full protocol — streaming text, tool cards, permission prompts — with no network at all. Ideal for wiring up a client before you log in. The recorded end-to-end run against Codeg's real client code path is in [`E2E_TEST_REPORT.md`](E2E_TEST_REPORT.md), and `scripts/e2e_codeg_browser.py` replays it as assertions.
+The mock upstream drives the full protocol — streaming text, tool cards, permission prompts — with no network at all. Ideal for wiring up a client before you log in. The recorded end-to-end run against Codeg's real client code path is in [`E2E_TEST_REPORT.md`](https://github.com/ana52070/museai-acp/blob/main/E2E_TEST_REPORT.md), and `scripts/e2e_codeg_browser.py` replays it as assertions.
 
 ---
 
@@ -165,25 +195,26 @@ The mock upstream drives the full protocol — streaming text, tool cards, permi
 
 ### Codeg
 
-Generate a config with the absolute path already filled in:
+Generate npm configuration without installing Python or checking out the repository:
 
 ```bash
-museai-acp print-codeg-config           # real muse.ai
-museai-acp print-codeg-config --mock    # no-account version
+npx museai-acp print-codeg-config --npx         # npm configuration
+npx museai-acp print-codeg-config --npx --mock  # no-account version
 ```
 
-Paste the output into **Codeg → Settings → Agents → Add custom agent → JSON**. It looks like this:
+Paste the output into **Codeg → Settings → Agents → Add custom agent → JSON**, or into the
+**分发信息 (JSON)** box of the **编辑智能体** dialog if the agent already exists.
+
+The `--npx` form, now that the package is on npm:
 
 ```json
 {
   "id": "museai-acp",
   "name": "museai-acp (muse.ai)",
-  "description": "ACP adapter for Meta muse.ai personal agents. …",
-  "version": "0.1.0",
+  "version": "0.1.7",
   "distribution": {
-    "uvx": {
-      "package": "/path/to/your/museai-acp",
-      "cmd": "museai-acp",
+    "npx": {
+      "package": "museai-acp@0.1.7",
       "args": [],
       "env": {}
     }
@@ -191,13 +222,14 @@ Paste the output into **Codeg → Settings → Agents → Add custom agent → J
 }
 ```
 
-Two things about that shape are deliberate, and both were learned the hard way during the recorded E2E run:
+It needs no Python and no checkout: Codeg runs `npm install -g museai-acp@0.1.7` itself, then uses
+the resulting launcher. The version is pinned inside `package` on purpose — a later breaking release
+cannot silently change what an existing config runs; bump it yourself to upgrade.
 
-* **`uvx`, not `binary`.** Codeg's `binary` distribution requires an `archive` URL; a bare local
-  `command` is rejected with HTTP 422 (`missing field 'archive'`).
-* **A path, not `museai-acp`.** The package is not on PyPI, so `uvx` given the bare name fails preflight
-  with *"museai-acp was not found in the package registry"*. `cmd` names the executable uvx should run
-  from the resolved environment.
+The `npx` distribution uses `package`, optional `args` and `env`; it needs no `cmd` key.
+After adding the agent, click Install once in Codeg. If its cached npm prefix still shows the
+agent as missing, restart Codeg. To try the adapter without an account, generate the configuration
+with `npx museai-acp print-codeg-config --npx --mock`.
 
 Then open a folder, start a session with that agent, and you should see **Mode** and **Approval** selectors.
 
@@ -284,7 +316,7 @@ only thing that actually reaches the WebSocket.
 ## Security model
 
 * **Path sandbox.** Every path is `os.path.realpath`-resolved and must stay inside the session `cwd`. Both `../` traversal and symlinks pointing outside are rejected — the check happens *after* link resolution, so a link cannot be used to escape.
-* **Read-only command whitelist.** `ls`, `cat`, `git status`, `python --version` and friends are auto-approved in `ask` mode. Any command containing `|`, `;`, `&&`, `>`, `$()` or backticks is *never* auto-approved, so a whitelisted first word cannot be smuggled into a compound command.
+* **Read-only command whitelist.** `cat`, `ls`, `dir`, `grep`, `find`, `git status`, `python --version` and friends are auto-approved in `ask` mode only after workspace path validation. Path arguments reject `../`, absolute paths, `~`, and symlinks resolving outside the workspace. `env` and `printenv` require manual approval in `ask` mode and are no longer auto-approved. Any command containing `|`, `;`, `&&`, `>`, `$()` or backticks is *never* auto-approved, so a whitelisted first word cannot be smuggled into a compound command.
 * **Approval before writes.** `edit_file` computes the unified diff and sends it as `session/request_permission` content *before* touching disk. Nothing is written until the user allows it.
 * **No credential exposure.** No cookie or token is ever read into a prompt, logged, or sent to a client. `--selftest` reports credential *presence*, never contents.
 * **Bounded blast radius.** Tool calls per turn are capped, shell output is truncated head-and-tail, child processes are killed as a tree on timeout or cancellation.
@@ -306,43 +338,15 @@ If those constraints do not fit, use a supported provider instead.
 
 ---
 
-## Development
+## Development and E2E checks
 
-```bash
-git clone https://github.com/ana52070/museai-acp
-cd museai-acp
-uv sync --all-extras
-uv run ruff check .
-uv run pytest -v
-uv run museai-acp --selftest
-uv run python scripts/e2e_codeg_browser.py   # offline E2E replay, no account needed
-```
-
-Current state on the published tree: `ruff` clean, **162** tests passing, `--selftest` `ok: true`
-(10 pass / 1 skip — the skip is the live-login check, which needs credentials), and the E2E replay
-at **37/37**. See [`E2E_TEST_REPORT.md`](E2E_TEST_REPORT.md).
-
-Layout:
-
-```
-src/museai_acp/
-  cli.py           entry point, subcommands
-  acp_server.py    ACP v1 lifecycle, modes, approval, tool loop
-  transport.py     thin adapter over muse-cli's Noise gateway
-  thread_pool.py   warm thread pool + guaranteed cleanup
-  parser.py        streaming <muse_tool> parser
-  tools.py         the four tools + unified diff
-  security.py      path sandbox, command whitelist, policy decisions
-  prompts.py       local_coding / cloud_muse system prompts
-  mock_gateway.py  offline upstream for tests and UI work
-  config.py        environment configuration
-  selftest.py      --selftest checks
-scripts/
-  e2e_codeg_browser.py  executable form of the E2E report
-```
+See the [repository development guide](https://github.com/ana52070/museai-acp#development)
+for the full pytest suite, `--selftest`, and `scripts/e2e_codeg_browser.py` commands.
+The E2E script distinguishes ordinary transcripts from demo prompts mentioning `demo.py`;
+`--strict-demo` explicitly enables the demo's chunk, tool and diff requirements.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/ana52070/museai-acp/blob/main/LICENSE).
 
-中文文档：[README.zh-CN.md](README.zh-CN.md)
+中文文档：[README.zh-CN.md](https://github.com/ana52070/museai-acp/blob/main/README.zh-CN.md)

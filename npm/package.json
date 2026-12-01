@@ -1,6 +1,6 @@
 {
   "name": "museai-acp",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "ACP adapter for Meta muse.ai personal agents - use Codeg or Zed with your own muse.ai quota. No Python required.",
   "license": "MIT",
   "author": "museai-acp contributors",

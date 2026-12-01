@@ -48,7 +48,7 @@ Verified on a real account, one prompt per capability:
 
 Video generation is **not** claimed: it was not tested, and the account used could not confirm it.
 
-Two caveats that matter in practice: image and video turns are slow (20 s+), so a client with a short
+Two caveats that matter in practice: image generation turns are slow (20 s+), so a client with a short
 timeout may give up before the answer lands; and a scratch thread's cleanup can arrive while the
 gateway is still finishing such a turn, which is why `session/close` retries a busy delete instead of
 leaking the thread.
@@ -119,13 +119,25 @@ npx museai-acp --version                    # try it without installing
 npm install -g museai-acp                   # or install it
 ```
 
-That covers Windows x64/arm64, macOS x64/arm64 and Linux x64/arm64. The installer pulls a ~23 MB
-tarball from the GitHub Release and verifies its byte count before unpacking.
+CI provides four prebuilt platforms:
+
+| Platform | Release identifier |
+| :--- | :--- |
+| Windows x64 | `windows-x86_64` |
+| macOS Intel | `darwin-x86_64` |
+| macOS Apple Silicon | `darwin-aarch64` |
+| Linux x64 | `linux-x86_64` |
+
+Windows ARM64 (`windows-aarch64`) and Linux ARM64 (`linux-aarch64`) currently have no CI
+prebuilt artifacts. Build from source or use the Python/`uv` installation below.
+The installer downloads a ~23 MB tarball, checks its byte count and verifies the `.sha256`
+sidecar when the Release includes one. A process lock serializes concurrent downloads and
+installation to prevent races.
 
 If you would rather use Python (or want to run from source), that path still works:
 
 ```bash
-uv tool install museai-acp
+uv tool install git+https://github.com/ana52070/museai-acp@v0.1.7
 ```
 
 Requires **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/). Either way,
@@ -153,7 +165,7 @@ The npm installer honours `npm_config_https_proxy` / `HTTPS_PROXY`, and
 `MUSEAI_ACP_RELEASE_BASE` lets you point it at a mirror instead of GitHub:
 
 ```bash
-MUSEAI_ACP_RELEASE_BASE=https://my-mirror.example/museai-acp/v0.1.6 npm install -g museai-acp
+MUSEAI_ACP_RELEASE_BASE=https://my-mirror.example/museai-acp/v0.1.7 npm install -g museai-acp
 ```
 
 The download resumes across dropped connections: a 40 MB body over an unreliable link is fetched in
@@ -216,6 +228,18 @@ Input echo is off, and the cookie is never logged, printed, or put in an error m
 > chat client that is the wrong shape. Pasting one cookie needs no browser automation and is verified
 > against the same endpoints, so it is both simpler and stronger.
 
+### CLI commands
+
+| Command | Effect |
+| :--- | :--- |
+| `museai-acp login` | Verify and save a session cookie. |
+| `museai-acp whoami` / `museai-acp logout` | Check or remove the stored login. |
+| `museai-acp cleanup` | Clean up orphaned `museai-acp` temporary conversations in your account; by default, only those older than 600 seconds. |
+| `museai-acp cleanup --dry-run` | Preview the conversations that would be removed. |
+| `museai-acp cleanup --all` | Remove all matching temporary conversations, regardless of age. |
+| `museai-acp print-codeg-config --npx` | Generate Codeg configuration for npm. |
+| `museai-acp --selftest` / `museai-acp --mock` | Run checks or start the offline mock adapter. |
+
 ### Verify
 
 ```bash
@@ -258,10 +282,10 @@ The `--npx` form, now that the package is on npm:
 {
   "id": "museai-acp",
   "name": "museai-acp (muse.ai)",
-  "version": "0.1.5",
+  "version": "0.1.7",
   "distribution": {
     "npx": {
-      "package": "museai-acp@0.1.5",
+      "package": "museai-acp@0.1.7",
       "args": [],
       "env": {}
     }
@@ -269,7 +293,7 @@ The `--npx` form, now that the package is on npm:
 }
 ```
 
-It needs no Python and no checkout: Codeg runs `npm install -g museai-acp@0.1.5` itself, then uses
+It needs no Python and no checkout: Codeg runs `npm install -g museai-acp@0.1.7` itself, then uses
 the resulting launcher. The version is pinned inside `package` on purpose — a later breaking release
 cannot silently change what an existing config runs; bump it yourself to upgrade.
 
@@ -280,7 +304,7 @@ If you would rather use the local-form distribution, the default `uvx` output lo
   "id": "museai-acp",
   "name": "museai-acp (muse.ai)",
   "description": "ACP adapter for Meta muse.ai personal agents. …",
-  "version": "0.1.5",
+  "version": "0.1.7",
   "distribution": {
     "uvx": {
       "package": "/path/to/your/museai-acp",
@@ -391,7 +415,7 @@ only thing that actually reaches the WebSocket.
 ## Security model
 
 * **Path sandbox.** Every path is `os.path.realpath`-resolved and must stay inside the session `cwd`. Both `../` traversal and symlinks pointing outside are rejected — the check happens *after* link resolution, so a link cannot be used to escape.
-* **Read-only command whitelist.** `ls`, `cat`, `git status`, `python --version` and friends are auto-approved in `ask` mode. Any command containing `|`, `;`, `&&`, `>`, `$()` or backticks is *never* auto-approved, so a whitelisted first word cannot be smuggled into a compound command.
+* **Read-only command whitelist.** `cat`, `ls`, `dir`, `grep`, `find`, `git status`, `python --version` and friends are auto-approved in `ask` mode only after workspace path validation. Path arguments reject `../`, absolute paths, `~`, and symlinks resolving outside the workspace. `env` and `printenv` require manual approval in `ask` mode and are no longer auto-approved. Any command containing `|`, `;`, `&&`, `>`, `$()` or backticks is *never* auto-approved, so a whitelisted first word cannot be smuggled into a compound command.
 * **Approval before writes.** `edit_file` computes the unified diff and sends it as `session/request_permission` content *before* touching disk. Nothing is written until the user allows it.
 * **No credential exposure.** No cookie or token is ever read into a prompt, logged, or sent to a client. `--selftest` reports credential *presence*, never contents.
 * **Bounded blast radius.** Tool calls per turn are capped, shell output is truncated head-and-tail, child processes are killed as a tree on timeout or cancellation.
@@ -425,9 +449,13 @@ uv run museai-acp --selftest
 uv run python scripts/e2e_codeg_browser.py   # offline E2E replay, no account needed
 ```
 
-Current state on the published tree: `ruff` clean, **162** tests passing, `--selftest` `ok: true`
-(10 pass / 1 skip — the skip is the live-login check, which needs credentials), and the E2E replay
-at **37/37**. See [`E2E_TEST_REPORT.md`](E2E_TEST_REPORT.md).
+Run the full pytest suite, `--selftest`, and `scripts/e2e_codeg_browser.py` with the commands
+above to check the current tree. The E2E script runs offline mock stdio scenarios and checks any
+local Codeg transcripts; `--skip-stdio` checks transcripts only. Demo requirements (three chunks,
+three tools and a diff) apply only when the first prompt mentions `demo.py` or `--strict-demo`
+is supplied. Sessions without a prompt are skipped; sessions without a `turn_end` are skipped
+while modified less than 60 seconds ago, and fail at or beyond that threshold.
+Historical results are in [`E2E_TEST_REPORT.md`](E2E_TEST_REPORT.md).
 
 Layout:
 
