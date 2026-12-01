@@ -254,22 +254,41 @@ class MuseCliTransport:
         return str(session_id)
 
     async def close_thread(self, thread_id: str) -> bool:
-        """Delete the temporary side chat this adapter created."""
+        """Delete the temporary side chat this adapter created.
+
+        Retries on the gateway's 409 "session has an active message": a scratch
+        thread can still be finishing a reply when cleanup runs (image generation
+        is slow), and the gateway refuses to delete a session mid-message. Without
+        the retry the thread leaks into the user's conversation list, which is
+        exactly what this pool exists to avoid.
+        """
         if not thread_id:
             return False
-        try:
-            async with self._request_lock:
-                await self._throttle()
-                gateway = self._gateway
-                if gateway is None:
-                    return False
-                await self._run_blocking(
-                    lambda: self._close_thread_blocking(gateway, thread_id)
-                )
-            return True
-        except Exception as exc:  # noqa: BLE001 - cleanup must never raise
-            log.warning("could not delete side chat %s: %s", thread_id, exc)
-            return False
+
+        delays = (0.0, 1.5, 4.0)
+        for attempt, delay in enumerate(delays, start=1):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                async with self._request_lock:
+                    await self._throttle()
+                    gateway = self._gateway
+                    if gateway is None:
+                        return False
+                    await self._run_blocking(
+                        lambda gw=gateway: self._close_thread_blocking(gw, thread_id)
+                    )
+                return True
+            except Exception as exc:  # noqa: BLE001 - cleanup must never raise
+                if _is_busy(exc) and attempt < len(delays):
+                    log.info(
+                        "side chat %s still busy (attempt %d/%d); retrying",
+                        thread_id, attempt, len(delays),
+                    )
+                    continue
+                log.warning("could not delete side chat %s: %s", thread_id, exc)
+                return False
+        return False
 
     def _close_thread_blocking(self, gateway: Any, thread_id: str) -> None:
         muse_cli_cli, _ = self._ensure_imported()
@@ -498,6 +517,21 @@ def _short_identity(identity: Any) -> str | None:
         if isinstance(value, str) and value:
             return value
     return None
+
+
+def _is_busy(exc: BaseException) -> bool:
+    """True when the gateway refused because the session is mid-message.
+
+    The gateway answers 409 with ``{"code":"conflict","message":"session has an
+    active message and cannot be deleted"}``. That is transient: the reply finishes
+    and the delete then succeeds, so the caller should retry rather than give up
+    and leak the thread.
+    """
+    status = getattr(exc, "status", None)
+    if status == 409:
+        return True
+    text = str(exc).lower()
+    return "409" in text or "active message" in text or "conflict" in text
 
 
 def _translate_exception(exc: BaseException) -> UpstreamError:

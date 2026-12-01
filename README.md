@@ -7,7 +7,12 @@
 
 **An ACP (Agent Client Protocol) adapter that puts your own [muse.ai](https://muse.ai) personal agent inside [Codeg](https://github.com/spacering-net/codeg) and [Zed](https://zed.dev/acp) — no public tunnel, no headless browser, one process.**
 
-`museai-acp` reuses [nikships/muse-cli](https://github.com/nikships/muse-cli)'s Noise-XX WebSocket transport, borrows the warm-thread idea from [www222fff/muse2api](https://github.com/www222fff/muse2api), and speaks ACP v1 over stdio. You get near-instant turns (a pre-warmed thread answers in ~5s instead of 20–40s) while spending *your own* muse.ai quota from *your own* account.
+`museai-acp` reuses [nikships/muse-cli](https://github.com/nikships/muse-cli)'s Noise-XX WebSocket transport, borrows the warm-thread idea from [www222fff/muse2api](https://github.com/www222fff/muse2api), and speaks ACP v1 over stdio, while spending *your own* muse.ai quota from *your own* account.
+
+Measured on a real account (Windows 11, proxied, 3 samples each): a cold thread answers its first
+token in **3.3–3.5 s**, a pre-warmed one in **1.8–3.8 s** — a median improvement of **1.17×**. The warm
+pool is worth keeping, but the widely-repeated "20–40 s cold" figure did not hold on this gateway and
+is not claimed here.
 
 > **Not to be confused with [`BrokkAi/muse-acp`](https://github.com/BrokkAi/muse-acp).** That project adapts **Meta Muse Code**, a terminal coding tool. This one adapts **Meta `muse.ai`**, the personal AI agent platform. Different upstream, different auth, different features — the two are unrelated beyond both emitting ACP.
 
@@ -20,7 +25,7 @@ Two modes, switched at any time from the client:
 | Mode | What runs | Local tools | muse.ai cloud abilities |
 | :--- | :--- | :--- | :--- |
 | **`local_coding`** (default) | You talk to the muse.ai agent, but all file and shell work happens **on your machine** through four sandboxed tools | ✅ `list_files`, `read_file`, `edit_file`, `run_shell` | ❌ explicitly forbidden by prompt |
-| **`cloud_muse`** | Pure pass-through: the native container-free cloud agent does the work | ❌ | ✅ browsing, Muse Mail, Goals/Tasks, image & video generation |
+| **`cloud_muse`** | Pure pass-through: the native container-free cloud agent does the work | ❌ | ✅ browsing, Muse Mail, Goals/Tasks, image generation — all four verified live, see below |
 
 Three approval policies:
 
@@ -29,6 +34,24 @@ Three approval policies:
 | **`ask`** (default) | auto | auto | **prompt** | **prompt** |
 | `read_only` | auto | auto | refused | refused |
 | `auto` | auto | auto | auto | auto |
+
+### What `cloud_muse` can actually do
+
+Verified on a real account, one prompt per capability:
+
+| Capability | Result | What it demonstrated |
+| :--- | :--- | :--- |
+| Web browsing | ✅ works | Fetched `https://example.com` and returned its `<h1>` text ("Example Domain") |
+| Goals / Tasks | ✅ works | Listed them correctly (the account's lists happened to be empty) |
+| Muse Mail | ✅ works | Named its real interface: `muse-mail` with `mailbox`, `messages`, `attachments`, `threads`, `owners` |
+| Image generation | ✅ works | Completed in ~21 s and offered a follow-up |
+
+Video generation is **not** claimed: it was not tested, and the account used could not confirm it.
+
+Two caveats that matter in practice: image and video turns are slow (20 s+), so a client with a short
+timeout may give up before the answer lands; and a scratch thread's cleanup can arrive while the
+gateway is still finishing such a turn, which is why `session/close` retries a busy delete instead of
+leaking the thread.
 
 ---
 
@@ -66,7 +89,14 @@ flowchart LR
 
 ### The warm-thread trick
 
-A cold muse.ai thread needs 20–40 seconds before its first token; a warmed one needs about five. So on startup `museai-acp` asynchronously creates `MUSEAI_WARM_POOL_SIZE` (default 1, max 2) scratch side chats and sends each one throwaway message. When a client opens a session, it gets a warm thread immediately and the pool refills in the background. Every thread the adapter creates is deleted on `session/close` or process exit, so your real muse.ai conversation list stays clean.
+A fresh muse.ai thread has to spin up its context before it can answer; a thread that has already been
+touched skips that. The measured difference on a real account is modest (1.8–3.8 s warm vs 3.3–3.5 s
+cold for the first token), but it is consistent, and it removes the worst-case tail rather than just
+the average. So on startup `museai-acp` asynchronously creates `MUSEAI_WARM_POOL_SIZE` (default 1, max 2)
+scratch side chats and sends each one throwaway message. When a client opens a session, it gets a warm
+thread immediately and the pool refills in the background. Every thread the adapter creates is deleted
+on `session/close` or process exit — including retrying the delete when the gateway reports the session
+is still mid-message — so your real muse.ai conversation list stays clean.
 
 ### Why tool tags instead of the cloud sandbox
 
@@ -82,15 +112,52 @@ In `local_coding` mode the muse.ai agent is told, in the system prompt, to expre
 
 ## Install
 
-Requires **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/).
+**No Python needed.** The npm package downloads a self-contained binary for your platform:
+
+```bash
+npx museai-acp --version                    # try it without installing
+npm install -g museai-acp                   # or install it
+```
+
+That covers Windows x64/arm64, macOS x64/arm64 and Linux x64/arm64. The installer pulls a ~23 MB
+tarball from the GitHub Release and verifies its byte count before unpacking.
+
+If you would rather use Python (or want to run from source), that path still works:
 
 ```bash
 uv tool install museai-acp
 ```
 
-[`muse-cli`](https://github.com/nikships/muse-cli) comes in automatically as a library dependency — it
-provides the Noise-XX transport. You do **not** need its command-line tool, and the `muse-cli`
-executable is not used by anything here.
+Requires **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/). Either way,
+[`muse-cli`](https://github.com/nikships/muse-cli) ships as a library dependency for the Noise-XX
+transport; you do **not** need its command-line tool.
+
+### Which install to pick
+
+Measured cold start, median of 5 runs on Windows 11 (`--version`, i.e. process start + import):
+
+| Method | Cold start | Notes |
+| :--- | :--- | :--- |
+| `node` + bundled binary (onedir) | **~270 ms** | what the npm package installs |
+| `python -m museai_acp` (venv) | ~218 ms | fastest, but needs Python installed |
+| `uvx --from …` (warm cache) | ~330 ms | what a `uvx`-configured client runs |
+| PyInstaller onefile | ~1157 ms | rejected: it unpacks 23 MB on every start |
+
+So the npm path costs a few tens of milliseconds over a hand-made Python environment and saves the
+user from installing one. That is the trade it is meant to make — it is not faster than Python, and the
+docs should not pretend otherwise.
+
+### Behind a proxy, or offline
+
+The npm installer honours `npm_config_https_proxy` / `HTTPS_PROXY`, and
+`MUSEAI_ACP_RELEASE_BASE` lets you point it at a mirror instead of GitHub:
+
+```bash
+MUSEAI_ACP_RELEASE_BASE=https://my-mirror.example/museai-acp/v0.1.4 npm install -g museai-acp
+```
+
+If the download fails — blocked host, no network — the install still succeeds and prints the URL and
+the exact path to drop the binary into. Nothing about a failed download breaks `npm install`.
 
 ### Log in
 

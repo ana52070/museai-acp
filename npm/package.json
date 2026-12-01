@@ -1,0 +1,51 @@
+{
+  "name": "museai-acp",
+  "version": "0.1.4",
+  "description": "ACP adapter for Meta muse.ai personal agents - use Codeg or Zed with your own muse.ai quota. No Python required.",
+  "license": "MIT",
+  "author": "museai-acp contributors",
+  "homepage": "https://github.com/ana52070/museai-acp#readme",
+  "bugs": {
+    "url": "https://github.com/ana52070/museai-acp/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ana52070/museai-acp.git"
+  },
+  "keywords": [
+    "acp",
+    "agent-client-protocol",
+    "muse",
+    "muse.ai",
+    "codeg",
+    "zed",
+    "agent",
+    "cli",
+    "meta"
+  ],
+  "bin": {
+    "museai-acp": "bin/museai-acp.js"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "scripts": {
+    "postinstall": "node lib/install.js"
+  },
+  "dependencies": {},
+  "optionalDependencies": {
+    "https-proxy-agent": "^7.0.6",
+    "tar": "^7.4.3"
+  }
+}

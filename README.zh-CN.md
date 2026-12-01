@@ -7,7 +7,11 @@
 
 **把你的 `muse.ai` 个人 Agent 接进 [Codeg](https://github.com/spacering-net/codeg) 和 [Zed](https://zed.dev/acp) 的 ACP（Agent Client Protocol）适配器 —— 单进程、零公网隧道、零无头浏览器。**
 
-`museai-acp` 复用 [nikships/muse-cli](https://github.com/nikships/muse-cli) 的 Noise-XX WebSocket 传输层，借鉴 [www222fff/muse2api](https://github.com/www222fff/muse2api) 的热会话池思路，通过 stdio 讲 ACP v1。你得到接近即时的响应（预热线程约 5 秒，而不是冷启动的 20–40 秒），花的是**你自己账号**的**你自己额度**。
+`museai-acp` 复用 [nikships/muse-cli](https://github.com/nikships/muse-cli) 的 Noise-XX WebSocket 传输层，借鉴 [www222fff/muse2api](https://github.com/www222fff/muse2api) 的热会话池思路，通过 stdio 讲 ACP v1，花的是**你自己账号**的**你自己额度**。
+
+真账号实测（Windows 11、走代理、各 3 次采样）：冷启 thread 首 token **3.3–3.5 秒**，预热 thread
+**1.8–3.8 秒**，中位数提升 **1.17 倍**。热池值得保留，但流传的「冷启 20–40 秒」在这个网关上不成立，
+我不会拿它当卖点。
 
 > ⚠️ **不要和 [`BrokkAi/muse-acp`](https://github.com/BrokkAi/muse-acp) 混淆。** 那个项目适配的是 **Meta Muse Code**（终端编程工具）；本项目适配的是 **Meta `muse.ai`**（个人 AI Agent 平台）。上游不同、认证不同、能力不同 —— 两者除了都输出 ACP 之外没有关系。
 
@@ -18,7 +22,7 @@
 | 模式 | 谁在干活 | 本地工具 | muse.ai 云端能力 |
 | :--- | :--- | :--- | :--- |
 | **`local_coding`**（默认） | 你和 muse.ai Agent 对话，但所有文件与 shell 操作都通过 4 个沙箱工具**在你本机**执行 | ✅ `list_files`、`read_file`、`edit_file`、`run_shell` | ❌ 提示词中明确禁止 |
-| **`cloud_muse`** | 纯透传：由原生云端 Agent 自己完成 | ❌ | ✅ 云端浏览、Muse Mail、Goals/Tasks、生图生视频 |
+| **`cloud_muse`** | 纯透传：由原生云端 Agent 自己完成 | ❌ | ✅ 云端浏览、Muse Mail、Goals/Tasks、生图 —— 四项均已实测，见下 |
 
 三种审批策略：
 
@@ -27,6 +31,23 @@
 | **`ask`**（默认） | 自动 | 自动 | **弹窗询问** | **弹窗询问** |
 | `read_only` | 自动 | 自动 | 直接拒绝 | 直接拒绝 |
 | `auto` | 自动 | 自动 | 自动 | 自动 |
+
+### `cloud_muse` 到底能做什么
+
+真账号实测，每项一条提示：
+
+| 能力 | 结果 | 它证明了什么 |
+| :--- | :--- | :--- |
+| 云端浏览 | ✅ 可用 | 抓取 `https://example.com` 并返回其 `<h1>` 文本（"Example Domain"） |
+| Goals / Tasks | ✅ 可用 | 正确列举（该账号的列表恰好为空） |
+| Muse Mail | ✅ 可用 | 报出真实接口：`muse-mail` 的 `mailbox` / `messages` / `attachments` / `threads` / `owners` |
+| 生图 | ✅ 可用 | 约 21 秒完成，并主动给出后续引导 |
+
+生**视频**不做宣称：没有测过，该账号也无法确认。
+
+两个实践中要注意的点：生图这类 turn 很慢（20 秒以上），客户端超时设得短可能在答案到达前就放弃；
+另外临时 thread 的清理可能撞上网关还在跑这类 turn，所以 `session/close` 遇到「会话忙」会重试删除，
+而不是把 thread 漏在你的会话列表里。
 
 ---
 
@@ -64,7 +85,12 @@ flowchart LR
 
 ### 热会话池原理
 
-muse.ai 新开 thread 的首个响应要 20–40 秒，已预热的只要约 5 秒。因此 `museai-acp` 启动后异步创建 `MUSEAI_WARM_POOL_SIZE`（默认 1，上限 2）个临时 side chat，各发一条极短的初始化消息并丢弃回复。客户端 `session/new` 时立刻分配一个热 thread，同时后台补齐。**所有由本适配器创建的 thread 都会在 `session/close` 或进程退出时删除**，不会污染你真实的 muse.ai 对话列表。
+全新的 muse.ai thread 要先把自己的上下文拉起来才能回答，已经「热」过的则跳过这一步。真账号实测的差距
+并不夸张（首 token 热 1.8–3.8 秒 vs 冷 3.3–3.5 秒），但方向稳定，而且消掉的是最坏情况的尾巴，不只是
+平均值。因此 `museai-acp` 启动后异步创建 `MUSEAI_WARM_POOL_SIZE`（默认 1，上限 2）个临时 side chat，
+各发一条极短的初始化消息并丢弃回复。客户端 `session/new` 时立刻分配一个热 thread，同时后台补齐。
+**所有由本适配器创建的 thread 都会在 `session/close` 或进程退出时删除** —— 如果网关回复「会话还在
+回消息中」导致删除失败，会自动重试 —— 不会污染你真实的 muse.ai 对话列表。
 
 ### 为什么用工具标签而不是云端沙箱
 
@@ -80,14 +106,51 @@ muse.ai 新开 thread 的首个响应要 20–40 秒，已预热的只要约 5 �
 
 ## 安装
 
-需要 **Python 3.11+** 与 [`uv`](https://docs.astral.sh/uv/)。
+**不需要 Python。** npm 包会按平台下载自带运行时的二进制：
+
+```bash
+npx museai-acp --version                    # 不安装直接试
+npm install -g museai-acp                   # 或装上
+```
+
+覆盖 Windows x64/arm64、macOS x64/arm64、Linux x64/arm64。安装脚本从 GitHub Release 拉一个
+约 23 MB 的 tarball，解压前会校验字节数。
+
+想用 Python 那套（或从源码跑）也仍然可以：
 
 ```bash
 uv tool install museai-acp
 ```
 
-[`muse-cli`](https://github.com/nikships/muse-cli) 会作为库依赖自动装上 —— 它提供 Noise-XX 传输层。
-你**不需要**它的命令行工具，本项目任何地方都不调用 `muse-cli` 可执行文件。
+需要 **Python 3.11+** 与 [`uv`](https://docs.astral.sh/uv/)。两种方式下
+[`muse-cli`](https://github.com/nikships/muse-cli) 都只作为库依赖提供 Noise-XX 传输层，
+你**不需要**它的命令行工具。
+
+### 该选哪种安装
+
+冷启动实测，Windows 11 上 5 次取中位数（`--version`，即进程启动 + 导入）：
+
+| 方式 | 冷启动 | 说明 |
+| :--- | :--- | :--- |
+| `node` + 内置二进制（onedir） | **约 270 ms** | npm 包装的就是这个 |
+| `python -m museai_acp`（venv） | 约 218 ms | 最快，但要求装了 Python |
+| `uvx --from …`（缓存已热） | 约 330 ms | 用 `uvx` 配置的客户端走这条 |
+| PyInstaller onefile | 约 1157 ms | 已弃用：每次启动都要解压 23 MB |
+
+所以 npm 这条路比手工装好的 Python 环境慢几十毫秒，换来的是用户不用装 Python。这就是它要做的
+取舍 —— **它并不比 Python 快**，文档不该说反。
+
+### 走代理或离线
+
+npm 安装脚本遵守 `npm_config_https_proxy` / `HTTPS_PROXY`；`MUSEAI_ACP_RELEASE_BASE` 可以把它指向
+镜像而不是 GitHub：
+
+```bash
+MUSEAI_ACP_RELEASE_BASE=https://my-mirror.example/museai-acp/v0.1.4 npm install -g museai-acp
+```
+
+下载失败（域名被墙、断网）时 `npm install` 本身仍然成功，并打印 URL 和应该把二进制放到的确切路径。
+下载失败不会破坏安装。
 
 ### 登录
 

@@ -1,0 +1,348 @@
+# museai-acp
+
+[![CI](https://github.com/ana52070/museai-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/ana52070/museai-acp/actions/workflows/ci.yml)
+[![Release](https://github.com/ana52070/museai-acp/actions/workflows/release.yml/badge.svg)](https://github.com/ana52070/museai-acp/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
+
+**An ACP (Agent Client Protocol) adapter that puts your own [muse.ai](https://muse.ai) personal agent inside [Codeg](https://github.com/spacering-net/codeg) and [Zed](https://zed.dev/acp) — no public tunnel, no headless browser, one process.**
+
+`museai-acp` reuses [nikships/muse-cli](https://github.com/nikships/muse-cli)'s Noise-XX WebSocket transport, borrows the warm-thread idea from [www222fff/muse2api](https://github.com/www222fff/muse2api), and speaks ACP v1 over stdio. You get near-instant turns (a pre-warmed thread answers in ~5s instead of 20–40s) while spending *your own* muse.ai quota from *your own* account.
+
+> **Not to be confused with [`BrokkAi/muse-acp`](https://github.com/BrokkAi/muse-acp).** That project adapts **Meta Muse Code**, a terminal coding tool. This one adapts **Meta `muse.ai`**, the personal AI agent platform. Different upstream, different auth, different features — the two are unrelated beyond both emitting ACP.
+
+---
+
+## What it does
+
+Two modes, switched at any time from the client:
+
+| Mode | What runs | Local tools | muse.ai cloud abilities |
+| :--- | :--- | :--- | :--- |
+| **`local_coding`** (default) | You talk to the muse.ai agent, but all file and shell work happens **on your machine** through four sandboxed tools | ✅ `list_files`, `read_file`, `edit_file`, `run_shell` | ❌ explicitly forbidden by prompt |
+| **`cloud_muse`** | Pure pass-through: the native container-free cloud agent does the work | ❌ | ✅ browsing, Muse Mail, Goals/Tasks, image & video generation |
+
+Three approval policies:
+
+| `approval_mode` | Reads | Whitelisted read-only shell | File writes | Other shell |
+| :--- | :--- | :--- | :--- | :--- |
+| **`ask`** (default) | auto | auto | **prompt** | **prompt** |
+| `read_only` | auto | auto | refused | refused |
+| `auto` | auto | auto | auto | auto |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph client["ACP client (Codeg / Zed)"]
+    UI[chat UI<br/>tool cards · permission dialog]
+  end
+
+  subgraph proc["museai-acp  (single process)"]
+    direction TB
+    ACP["acp_server.py<br/>ACP v1 over stdio<br/>JSON-RPC 2.0"]
+    PIPE["parser.py<br/>streaming &lt;muse_tool&gt; parser"]
+    POOL["thread_pool.py<br/>warm thread pool (0-2)"]
+    SAFE["security.py<br/>realpath sandbox<br/>command whitelist"]
+    TOOLS["tools.py<br/>4 atomic tools<br/>unified diff"]
+    TX["transport.py<br/>min interval · error classes"]
+  end
+
+  subgraph up["upstream"]
+    GATE["muse-cli gateway<br/>Noise-XX over WSS"]
+    MUSE["muse.ai personal agent<br/>(your account, your quota)"]
+  end
+
+  UI <-->|stdout: JSON-RPC<br/>stderr: logs| ACP
+  ACP --> PIPE
+  ACP --> POOL
+  ACP --> SAFE --> TOOLS
+  POOL --> TX
+  ACP --> TX
+  TX -->|protobuf frames| GATE --> MUSE
+```
+
+### The warm-thread trick
+
+A cold muse.ai thread needs 20–40 seconds before its first token; a warmed one needs about five. So on startup `museai-acp` asynchronously creates `MUSEAI_WARM_POOL_SIZE` (default 1, max 2) scratch side chats and sends each one throwaway message. When a client opens a session, it gets a warm thread immediately and the pool refills in the background. Every thread the adapter creates is deleted on `session/close` or process exit, so your real muse.ai conversation list stays clean.
+
+### Why tool tags instead of the cloud sandbox
+
+In `local_coding` mode the muse.ai agent is told, in the system prompt, to express local work as XML tags:
+
+```xml
+<muse_tool name="edit_file">{"path": "hello.py", "old_text": "", "new_text": "print('hi')\n", "create_if_missing": true}</muse_tool>
+```
+
+`parser.py` is a streaming state machine, not a regex: it holds back any suffix that could still become `<muse_tool`, so half-written tags never flash into the chat body, then emits each call as a real `tool_call` update with a unified diff for approval.
+
+---
+
+## Install
+
+Requires **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/).
+
+```bash
+uv tool install museai-acp
+```
+
+[`muse-cli`](https://github.com/nikships/muse-cli) comes in automatically as a library dependency — it
+provides the Noise-XX transport. You do **not** need its command-line tool, and the `muse-cli`
+executable is not used by anything here.
+
+### Log in
+
+```bash
+museai-acp login           # paste a session cookie; verified before it is saved
+museai-acp whoami          # check the stored login against muse.ai
+museai-acp logout          # delete it
+```
+
+`login` asks for **one cookie** — `hatch_sess` — and proves it works before writing anything:
+
+1. It calls `POST https://muse.ai/api/auth/check`, exactly like the gateway does.
+2. Then `GET https://muse.ai/api/session` to resolve your personal VM.
+3. Only if both succeed does it write `~/.config/muse-cli/cookies.txt`
+   (`%USERPROFILE%\.config\muse-cli\` on Windows), mode `0600`, keeping one `.bak`.
+
+So a `login` that reports success means the login **actually works** — it is not just a file write.
+A failed attempt never touches an existing login, so you cannot lock yourself out by pasting a stale
+value.
+
+**Where to get the cookie.** Open <https://muse.ai> in a browser and log in, then:
+
+| Browser | Where |
+| :--- | :--- |
+| Chrome / Edge / Brave | F12 → Application → Cookies → `https://muse.ai` |
+| Firefox | F12 → Storage → Cookies → `https://muse.ai` |
+| Safari | Develop → Show Web Inspector → Storage → Cookies |
+
+Copy the `hatch_sess` **value**, or select the whole cookie list and copy it as one
+`a=b; c=d` string. Either works, and so does a Netscape jar or a `{"cookies": {...}}` JSON export —
+`login` accepts all four and strips the `Cookie:` prefix, quotes, and stray BOM/zero-width
+characters that copy-paste tends to pick up.
+
+Non-interactive use works too, for a script or a fresh machine:
+
+```bash
+pbpaste | museai-acp login          # macOS
+Get-Clipboard | museai-acp login    # Windows PowerShell
+museai-acp login < cookies.txt      # from a file
+```
+
+Input echo is off, and the cookie is never logged, printed, or put in an error message.
+
+> **Why not `muse-cli auth export`?** That command reads cookies *out of a browser profile*, which on
+> Windows and Linux requires Chrome remote debugging plus the Node package `agent-browser`, and on any
+> platform requires you to already be logged in inside a local browser. For an adapter spawned by a
+> chat client that is the wrong shape. Pasting one cookie needs no browser automation and is verified
+> against the same endpoints, so it is both simpler and stronger.
+
+### Verify
+
+```bash
+museai-acp --selftest     # offline checks, plus a real login check if one is stored
+```
+
+`--selftest` prints JSON and exits non-zero on failure. The 10 local checks need no account; the
+`muse_login` check reports **skip** when no login is stored, **fail** if a stored login no longer
+verifies, and **pass** with your VM id when it does. So an expired cookie shows up as a red check
+rather than a silent surprise mid-session.
+
+### Try it without an account
+
+```bash
+museai-acp --mock
+```
+
+The mock upstream drives the full protocol — streaming text, tool cards, permission prompts — with no network at all. Ideal for wiring up a client before you log in. The recorded end-to-end run against Codeg's real client code path is in [`E2E_TEST_REPORT.md`](E2E_TEST_REPORT.md), and `scripts/e2e_codeg_browser.py` replays it as assertions.
+
+---
+
+## Client setup
+
+### Codeg
+
+Generate a config with the absolute path already filled in:
+
+```bash
+museai-acp print-codeg-config           # real muse.ai
+museai-acp print-codeg-config --mock    # no-account version
+```
+
+Paste the output into **Codeg → Settings → Agents → Add custom agent → JSON**. It looks like this:
+
+```json
+{
+  "id": "museai-acp",
+  "name": "museai-acp (muse.ai)",
+  "description": "ACP adapter for Meta muse.ai personal agents. …",
+  "version": "0.1.0",
+  "distribution": {
+    "uvx": {
+      "package": "/path/to/your/museai-acp",
+      "cmd": "museai-acp",
+      "args": [],
+      "env": {}
+    }
+  }
+}
+```
+
+Two things about that shape are deliberate, and both were learned the hard way during the recorded E2E run:
+
+* **`uvx`, not `binary`.** Codeg's `binary` distribution requires an `archive` URL; a bare local
+  `command` is rejected with HTTP 422 (`missing field 'archive'`).
+* **A path, not `museai-acp`.** The package is not on PyPI, so `uvx` given the bare name fails preflight
+  with *"museai-acp was not found in the package registry"*. `cmd` names the executable uvx should run
+  from the resolved environment.
+
+Then open a folder, start a session with that agent, and you should see **Mode** and **Approval** selectors.
+
+### Zed
+
+In `~/.config/zed/settings.json`:
+
+```json
+{
+  "agent_servers": {
+    "museai-acp": {
+      "command": "museai-acp",
+      "args": [],
+      "env": {
+        "MUSEAI_WARM_POOL_SIZE": "1"
+      }
+    }
+  }
+}
+```
+
+### Any other ACP client
+
+Point it at `museai-acp` as the agent command. It speaks ACP v1 over stdio: JSON-RPC 2.0, one message per line on stdout, all logging on stderr.
+
+---
+
+## Configuration
+
+Every setting is an environment variable, so it can be passed through a client's `env` block.
+
+| Variable | Default | Meaning |
+| :--- | :--- | :--- |
+| `MUSEAI_MODE` | `local_coding` | Initial mode: `local_coding` or `cloud_muse`. |
+| `MUSEAI_APPROVAL_MODE` | `ask` | Initial approval policy: `ask`, `read_only`, `auto`. |
+| `MUSEAI_WARM_POOL_SIZE` | `1` | Warm threads to keep. `0` disables the pool, `2` is the max. |
+| `MUSEAI_WARM_POOL_IDLE_TTL_SEC` | `600` | Idle time before a warm thread is retired. |
+| `MUSEAI_WARM_POOL_READY_TIMEOUT_SEC` | `90` | How long a warm-up may take before it is abandoned. |
+| `MUSEAI_MIN_INTERVAL_MS` | `800` | Minimum gap between upstream requests (anti-throttle). |
+| `MUSEAI_MAX_TOOL_STEPS` | `12` | Tool calls allowed per turn, then the loop stops. |
+| `MUSEAI_READ_LIMIT_BYTES` | `65536` | Max bytes `read_file` returns. |
+| `MUSEAI_SHELL_OUTPUT_LIMIT` | `8000` | Max characters of combined shell output. |
+| `MUSEAI_SHELL_TIMEOUT_SEC` | `60` | Ceiling for `run_shell` timeouts. |
+| `MUSEAI_LIST_MAX_DEPTH` | `3` | Ceiling for `list_files` depth. |
+| `MUSEAI_REPLY_TIMEOUT_SEC` | `240` | Longest wait for a completed muse.ai reply. |
+| `MUSEAI_FIRST_TOKEN_TIMEOUT_SEC` | `120` | Longest wait for *any* reply before giving up. |
+| `MUSEAI_REPLY_POLL_SEC` | `1.0` | History poll interval while a reply streams. |
+| `MUSEAI_ALLOW_OUTSIDE_CWD` | `false` | Escape hatch for the path sandbox. Leave off. |
+| `MUSEAI_PROXY` | auto | Proxy for the upstream. Defaults to `HTTPS_PROXY`, then the Windows system proxy. |
+| `MUSEAI_MOCK` | `false` | Same as `--mock`. |
+| `MUSEAI_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`. |
+| `MUSE_COOKIES_FILE` | muse-cli default | Override the cookie file location. |
+| `MUSE_CLI_CONFIG_DIR` | `~/.config/muse-cli` | Override muse-cli's config dir. |
+
+### Behind a proxy
+
+If your machine needs a proxy to reach meta.com infrastructure (a corporate proxy, or a local
+VPN client), the adapter picks it up automatically:
+
+1. `MUSEAI_PROXY`, then `HTTPS_PROXY` / `ALL_PROXY` (upper or lower case);
+2. otherwise the Windows system proxy from the registry.
+
+Set `MUSEAI_NO_PROXY=*` to force a direct connection. A bare `host:port` is accepted and gets an
+`http://` prefix.
+
+This matters more than it sounds. `curl_cffi` — the HTTP client `muse-cli` uses — does **not** read the
+Windows system proxy on its own, and its `WebSocket.connect()` accepts a `proxies=` argument but
+silently ignores it. Without the handling above the symptom is misleading: `museai-acp login` succeeds
+(because browsers and `Invoke-WebRequest` do honour the system proxy) while the chat connection times
+out, which looks like a server fault. The adapter now sets the proxy at the libcurl level, which is the
+only thing that actually reaches the WebSocket.
+
+### Slash commands
+
+| Command | Effect |
+| :--- | :--- |
+| `/mode local_coding` \| `/mode cloud_muse` | Switch mode mid-session. |
+| `/status` | Mode, approval policy, warm-pool counters, login state, cwd. |
+| `/clear-pool` | Delete warm threads and rebuild the pool. |
+| `/help` | List commands. |
+
+---
+
+## Security model
+
+* **Path sandbox.** Every path is `os.path.realpath`-resolved and must stay inside the session `cwd`. Both `../` traversal and symlinks pointing outside are rejected — the check happens *after* link resolution, so a link cannot be used to escape.
+* **Read-only command whitelist.** `ls`, `cat`, `git status`, `python --version` and friends are auto-approved in `ask` mode. Any command containing `|`, `;`, `&&`, `>`, `$()` or backticks is *never* auto-approved, so a whitelisted first word cannot be smuggled into a compound command.
+* **Approval before writes.** `edit_file` computes the unified diff and sends it as `session/request_permission` content *before* touching disk. Nothing is written until the user allows it.
+* **No credential exposure.** No cookie or token is ever read into a prompt, logged, or sent to a client. `--selftest` reports credential *presence*, never contents.
+* **Bounded blast radius.** Tool calls per turn are capped, shell output is truncated head-and-tail, child processes are killed as a tree on timeout or cancellation.
+
+---
+
+## Risks and scope — please read
+
+`museai-acp` talks to muse.ai through an **unofficial, reverse-engineered gateway** (via `muse-cli`). Understand what that means:
+
+* **Personal, low-frequency use only.** It is built for one person driving one account interactively. Do not use it to batch jobs, to serve multiple users, or as a production backend.
+* **Do not hammer the API.** Defaults are deliberately conservative: one request at a time, an 800 ms minimum gap, no retry loops on auth failure. Raising these risks rate-limits or account action.
+* **It can break at any time.** muse.ai may change its protocol or invalidate the approach. Nothing here is endorsed by Meta or muse.ai.
+* **Your quota, your responsibility.** Every prompt spends your own account's allowance.
+* **The sandbox protects your filesystem, not your account.** Path and command guards limit what the *model* can do locally. They do not make the upstream service trustworthy.
+* **`auto` approval means auto.** In that mode the model can write files and run commands without asking. Use it only in a scratch directory.
+
+If those constraints do not fit, use a supported provider instead.
+
+---
+
+## Development
+
+```bash
+git clone https://github.com/ana52070/museai-acp
+cd museai-acp
+uv sync --all-extras
+uv run ruff check .
+uv run pytest -v
+uv run museai-acp --selftest
+uv run python scripts/e2e_codeg_browser.py   # offline E2E replay, no account needed
+```
+
+Current state on the published tree: `ruff` clean, **162** tests passing, `--selftest` `ok: true`
+(10 pass / 1 skip — the skip is the live-login check, which needs credentials), and the E2E replay
+at **37/37**. See [`E2E_TEST_REPORT.md`](E2E_TEST_REPORT.md).
+
+Layout:
+
+```
+src/museai_acp/
+  cli.py           entry point, subcommands
+  acp_server.py    ACP v1 lifecycle, modes, approval, tool loop
+  transport.py     thin adapter over muse-cli's Noise gateway
+  thread_pool.py   warm thread pool + guaranteed cleanup
+  parser.py        streaming <muse_tool> parser
+  tools.py         the four tools + unified diff
+  security.py      path sandbox, command whitelist, policy decisions
+  prompts.py       local_coding / cloud_muse system prompts
+  mock_gateway.py  offline upstream for tests and UI work
+  config.py        environment configuration
+  selftest.py      --selftest checks
+scripts/
+  e2e_codeg_browser.py  executable form of the E2E report
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+中文文档：[README.zh-CN.md](README.zh-CN.md)

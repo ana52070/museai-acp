@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "museai-acp"
-version = "0.1.3"
+version = "0.1.4"
 description = "ACP (Agent Client Protocol) adapter for Meta muse.ai personal agents — use Codeg/Zed with your own muse.ai quota."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -31,6 +31,8 @@ dev = [
   "pytest>=8.2",
   "pytest-asyncio>=0.24",
   "ruff>=0.6",
+  # Builds the standalone binary that the npm package downloads.
+  "pyinstaller>=6.10",
 ]
 
 [project.scripts]
@@ -46,6 +48,8 @@ dev = [
   "pytest>=8.2",
   "pytest-asyncio>=0.24",
   "ruff>=0.6",
+  # Builds the standalone binary that the npm package downloads.
+  "pyinstaller>=6.10",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -58,7 +62,14 @@ include = ["src/museai_acp", "tests", "README.md", "README.zh-CN.md", "LICENSE"]
 line-length = 100
 target-version = "py311"
 src = ["src", "tests"]
-extend-exclude = ["_scratch"]
+extend-exclude = [
+  "_scratch",
+  # Build output and the npm package's vendored binary, never linted.
+  "dist-binary",
+  "dist-release",
+  "build-binary",
+  "npm/lib/bin",
+]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "BLE", "C4", "SIM", "RET", "ARG", "PIE", "RUF"]

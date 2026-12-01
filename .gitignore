@@ -24,6 +24,13 @@ __pycache__/
 build/
 dist/
 sdist/
+# PyInstaller output and the npm package's downloaded binary.
+dist-binary/
+dist-release/
+build-binary/
+npm/lib/bin/
+npm/node_modules/
+npm/*.tgz
 wheels/
 *.egg-info/
 .eggs/

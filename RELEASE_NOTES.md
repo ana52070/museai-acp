@@ -1,6 +1,6 @@
-# museai-acp v0.1.3
+# museai-acp v0.1.4
 
-**Fourth cut of the first public release.** An ACP (Agent Client Protocol) adapter that puts your own
+**Fifth cut of the first public release.** An ACP (Agent Client Protocol) adapter that puts your own
 [muse.ai](https://muse.ai) personal agent inside Codeg and Zed — single process, no public
 tunnel, no headless browser.
 
@@ -124,8 +124,51 @@ The full table, plus the security model and the risks section, is in the
 | Login flow E2E against a local muse.ai stand-in | 19 checks pass — paste, verify, save, whoami, reject bad cookie, logout |
 | **Live muse.ai conversation** | **PASS** — gateway connected in 0.9 s, first token in 3.3 s, exact reply received |
 | **Live muse.ai tool loop** | **PASS** — 1 permission prompt, `edit_file` + `read_file`, real file written and read back, `end_turn` in 9.8 s |
-| `uv build` | `museai_acp-0.1.3-py3-none-any.whl` + `sdist` |
+| **`cloud_muse` capabilities** | **PASS** — browsing (fetched a real page), Goals/Tasks, Muse Mail (named its real subcommands), image generation (~21 s) |
+| **Warm-pool benchmark** | 3 cold + 3 warm turns: 1.8–3.8 s vs 3.3–3.5 s first token, **1.17×** median |
+| **npm package** | `npm install -g` end to end in a throwaway prefix: downloads, unpacks, `--version` and `--selftest` both pass |
+| `uv build` | `museai_acp-0.1.4-py3-none-any.whl` + `sdist` |
 | Live Codeg UI E2E (`--mock`) | 4 scenarios pass — see [`E2E_TEST_REPORT.md`](E2E_TEST_REPORT.md) |
+
+### Added in v0.1.4 — npm distribution, no Python required
+
+```bash
+npx museai-acp --version
+npm install -g museai-acp
+```
+
+The npm package is a small JS shim plus a postinstall that downloads a self-contained binary for the
+platform from the GitHub Release (Windows/macOS/Linux, x64 and arm64). `bin` points at a JS shim, not
+at the executable, because npm's `bin` is only portable for JS files.
+
+Four decisions worth knowing about, each from a failure this ran into:
+
+- **onedir, not onefile.** PyInstaller's onefile unpacks 23 MB on *every* start: measured 1157 ms cold
+  vs 270 ms for onedir. The tarball ships the executable plus its `_internal/` directory.
+- **A failed download does not fail the install.** A blocked GitHub is common; `npm install` still
+  succeeds and prints the URL and the exact path to drop the binary into. The launcher repeats that
+  message if you then run it.
+- **Proxies are honoured**, via `npm_config_https_proxy` / `HTTPS_PROXY`, and
+  `MUSEAI_ACP_RELEASE_BASE` points the downloader at a mirror.
+- **The byte count is verified before unpacking**, because a truncated download is otherwise
+  indistinguishable from a working one until the client fails to spawn it.
+
+### Corrected in v0.1.4 — the performance claims were wrong
+
+The README said a cold thread needs 20–40 s and a warm one ~5 s. Measured on a real account, that is
+not true on this gateway:
+
+| | Was claimed | Measured |
+| :--- | :--- | :--- |
+| Cold first token | 20–40 s | **3.3–3.5 s** |
+| Warm first token | ~5 s | **1.8–3.8 s** |
+| Speedup | 4–8× | **1.17×** |
+
+The warm pool is still worth keeping — it removes the worst-case tail and its counters are visible in
+`/status` — but the inflated numbers are gone from both READMEs. The claim is now the measurement.
+
+Also corrected: the docs promised "image & video generation". Image generation is verified; **video is
+not**, so it is no longer claimed.
 
 ### Added in v0.1.3 — proxy support (this one really mattered)
 
@@ -191,8 +234,8 @@ is ASCII.
   does not need editing for every release.
 
 If you already installed v0.1.0 and ran `print-codeg-config`, that config would not have registered —
-use v0.1.3. The ACP server, transport, pool, parser, tools and security layers are unchanged since
-v0.1.0; what changed is the CLI: the config generator (v0.1.1), login (v0.1.2) and proxy support (v0.1.3).
+use v0.1.4. The ACP server, transport, pool, parser, tools and security layers are unchanged since
+v0.1.0; what changed is the CLI: the config generator (v0.1.1), login (v0.1.2), proxy support (v0.1.3) and the npm distribution (v0.1.4).
 
 ## Known limitations
 
