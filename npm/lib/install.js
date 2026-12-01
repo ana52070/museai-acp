@@ -25,6 +25,12 @@
  *    whole install degraded to "download it manually". Retries alone would still
  *    throw away 30 MB of progress each time, so a dropped transfer resumes with a
  *    `Range` request from the byte we already have.
+ *
+ * 6. **The launcher must be able to do this too.** This file is required by
+ *    `bin/museai-acp.js` as well as run as the postinstall, because npm is moving
+ *    to block unreviewed install scripts (`strict-allow-scripts` already aborts
+ *    the install outright). If the only route to the binary were the postinstall,
+ *    the package would stop installing the day that becomes the default.
  */
 
 "use strict";
@@ -208,25 +214,28 @@ async function extract(tarball, dest) {
   await tar.x({ file: tarball, cwd: dest });
 }
 
-async function main() {
-  if (process.env.MUSEAI_ACP_SKIP_DOWNLOAD) {
-    console.log("museai-acp: skipping binary download (MUSEAI_ACP_SKIP_DOWNLOAD)");
-    return;
-  }
+async function ensureBinary({ quiet = false } = {}) {
+  // Shared by the postinstall (a convenience: fetch it early) and by the launcher
+  // (the load-bearing path). npm is moving towards blocking unreviewed install
+  // scripts -- `strict-allow-scripts` already aborts the whole install with
+  // ESTRICTALLOWSCRIPTS -- so a package whose binary can *only* arrive via
+  // postinstall is one npm update away from being uninstallable. Running the same
+  // fetch from the launcher makes the postinstall an optimisation rather than a
+  // requirement.
+  const log = quiet ? () => {} : (msg) => console.log(msg);
 
   const existing = path.join(BIN_DIR, EXE);
   if (fs.existsSync(existing)) {
-    console.log(`museai-acp: binary already present at ${existing}`);
-    return;
+    log(`museai-acp: binary already present at ${existing}`);
+    return existing;
   }
 
   const asset = assetName();
   if (!asset) {
-    console.log(
-      `museai-acp: no prebuilt binary for ${process.platform}/${process.arch}.`
+    throw new Error(
+      `no prebuilt binary for ${process.platform}/${process.arch}; ` +
+        "build one with: python scripts/build_binary.py --onedir"
     );
-    console.log("  Build one with:  python scripts/build_binary.py --onedir");
-    return;
   }
 
   const url = downloadUrl(asset);
@@ -234,11 +243,10 @@ async function main() {
   // asset is resumable, but resuming one from a different version would splice two
   // archives together. A fresh version therefore starts from zero.
   const tmp = path.join(pkgRoot, `.download-${asset}`);
-  console.log(`museai-acp: downloading ${asset}`);
+  log(`museai-acp: downloading ${asset}`);
 
   try {
     await download(url, tmp, proxyAgent());
-
     await extract(tmp, BIN_DIR);
     await fsp.rm(tmp, { force: true });
 
@@ -249,28 +257,59 @@ async function main() {
     if (process.platform !== "win32") {
       await fsp.chmod(bin, 0o755);
     }
-    console.log(`museai-acp: installed ${bin}`);
+    log(`museai-acp: installed ${bin}`);
+    return bin;
   } catch (err) {
-    // Deliberately not fatal: see constraint 1 in the header.
     await fsp.rm(tmp, { force: true }).catch(() => {});
-    console.log("");
-    console.log(`museai-acp: could not download the binary automatically.`);
-    console.log(`  reason: ${err.message}`);
-    if (process.env.MUSEAI_ACP_DEBUG) {
-      console.log(`  url   : ${url}`);
-      console.log(`  stack : ${(err.stack || "").split("\n").slice(0, 4).join("\n          ")}`);
-    }
-    console.log("");
-    console.log(`  Download it manually and place it at:`);
-    console.log(`    ${path.join(BIN_DIR, EXE)}`);
-    console.log(`  From: ${url}`);
-    console.log("");
-    console.log(`  Or build from source:`);
-    console.log(`    python scripts/build_binary.py --onedir`);
-    console.log("");
+    err.url = url;
+    throw err;
   }
 }
 
-main().catch((err) => {
-  console.log(`museai-acp: postinstall skipped (${err.message})`);
-});
+function reportFailure(err, { verbose = true } = {}) {
+  const url = err.url || "(unknown)";
+  if (verbose) {
+    console.error("");
+    console.error("museai-acp: could not download the binary automatically.");
+    console.error(`  reason: ${err.message}`);
+  }
+  if (process.env.MUSEAI_ACP_DEBUG) {
+    console.error(`  url   : ${url}`);
+    console.error(
+      `  stack : ${(err.stack || "").split("\n").slice(0, 4).join("\n          ")}`
+    );
+  }
+  console.error("");
+  console.error("  Download it manually and place it at:");
+  console.error(`    ${path.join(BIN_DIR, EXE)}`);
+  console.error(`  From: ${url}`);
+  console.error("");
+  console.error("  Behind a proxy, set HTTPS_PROXY or npm_config_https_proxy.");
+  console.error("  Or build from source:");
+  console.error("    python scripts/build_binary.py --onedir");
+  console.error("");
+}
+
+async function main() {
+  if (process.env.MUSEAI_ACP_SKIP_DOWNLOAD) {
+    console.log("museai-acp: skipping binary download (MUSEAI_ACP_SKIP_DOWNLOAD)");
+    return;
+  }
+
+  try {
+    await ensureBinary();
+  } catch (err) {
+    // Deliberately not fatal: a blocked GitHub or an offline install must not
+    // break `npm install` for someone who only wanted the package. The launcher
+    // retries the same download on first run, and explains itself if it fails.
+    reportFailure(err);
+  }
+}
+
+module.exports = { ensureBinary, reportFailure, assetName, downloadUrl };
+
+if (require.main === module) {
+  main().catch((err) => {
+    console.log(`museai-acp: postinstall skipped (${err.message})`);
+  });
+}

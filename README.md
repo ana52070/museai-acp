@@ -153,7 +153,7 @@ The npm installer honours `npm_config_https_proxy` / `HTTPS_PROXY`, and
 `MUSEAI_ACP_RELEASE_BASE` lets you point it at a mirror instead of GitHub:
 
 ```bash
-MUSEAI_ACP_RELEASE_BASE=https://my-mirror.example/museai-acp/v0.1.5 npm install -g museai-acp
+MUSEAI_ACP_RELEASE_BASE=https://my-mirror.example/museai-acp/v0.1.6 npm install -g museai-acp
 ```
 
 The download resumes across dropped connections: a 40 MB body over an unreliable link is fetched in
@@ -162,6 +162,11 @@ it is unpacked.
 
 If the download fails — blocked host, no network — the install still succeeds and prints the URL and
 the exact path to drop the binary into. Nothing about a failed download breaks `npm install`.
+
+The binary is **not** delivered only by the postinstall. If npm blocks install scripts — `--ignore-scripts`,
+`--strict-allow-scripts`, or `npx museai-acp`, none of which run it — the launcher downloads the binary
+itself on first run and says so once. That matters because npm's own docs state that a future release
+will block unreviewed install scripts by default.
 
 ### Log in
 

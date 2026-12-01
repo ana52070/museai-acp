@@ -1,14 +1,14 @@
-# museai-acp v0.1.5
+# museai-acp v0.1.6
 
-**Sixth cut of the first public release.** An ACP (Agent Client Protocol) adapter that puts your own
+**Seventh cut of the first public release.** An ACP (Agent Client Protocol) adapter that puts your own
 [muse.ai](https://muse.ai) personal agent inside Codeg and Zed — single process, no public
 tunnel, no headless browser.
 
 > **Use this release.** v0.1.0's `print-codeg-config` emitted a Codeg distribution the API rejects, so
 > its generated config would not register. See *Fixed since v0.1.0* below.
 
-> **On npm:** `npm install -g museai-acp`. v0.1.4 was the first npm release; v0.1.5 fixes the install
-> failing on an unreliable connection (see below), so prefer this one.
+> **On npm:** `npm install -g museai-acp`. v0.1.4 was the first npm release; v0.1.5 made the download
+> resumable; v0.1.6 removes the dependency on npm's postinstall ever running.
 
 > Not to be confused with [`BrokkAi/muse-acp`](https://github.com/BrokkAi/muse-acp), which adapts
 > **Meta Muse Code** (a terminal coding tool). This project adapts **Meta `muse.ai`**, the personal
@@ -131,8 +131,50 @@ The full table, plus the security model and the risks section, is in the
 | **`cloud_muse` capabilities** | **PASS** — browsing (fetched a real page), Goals/Tasks, Muse Mail (named its real subcommands), image generation (~21 s) |
 | **Warm-pool benchmark** | 3 cold + 3 warm turns: 1.8–3.8 s vs 3.3–3.5 s first token, **1.17×** median |
 | **npm package** | `npm install -g` end to end in a throwaway prefix: downloads, unpacks, `--version` and `--selftest` both pass |
-| `uv build` | `museai_acp-0.1.5-py3-none-any.whl` + `sdist` |
+| `uv build` | `museai_acp-0.1.6-py3-none-any.whl` + `sdist` |
 | Live Codeg UI E2E (`--mock`) | 4 scenarios pass — see [`E2E_TEST_REPORT.md`](E2E_TEST_REPORT.md) |
+
+### Fixed in v0.1.6 — the npm install no longer depends on postinstall
+
+Installing v0.1.5 printed this, and it is not cosmetic:
+
+```
+npm warn allow-scripts 1 package has install scripts not yet covered by allowScripts:
+npm warn allow-scripts   museai-acp@0.1.5 (postinstall: node lib/install.js)
+```
+
+npm's own documentation for `npm approve-scripts` says the field is currently **advisory** — install
+scripts still run — but that **"a future release will block unreviewed install scripts."** For a
+package whose binary only arrives via postinstall, that future is fatal, and it is already reachable
+today: `--strict-allow-scripts` aborts the whole install.
+
+Measured, not assumed:
+
+```
+$ npm install -g museai-acp@0.1.5 --strict-allow-scripts
+npm error code ESTRICTALLOWSCRIPTS
+npm error --strict-allow-scripts: 1 package(s) have install scripts not covered by allowScripts:
+npm error   museai-acp@0.1.5 (postinstall: node lib/install.js)
+→ exit 1, binary absent
+```
+
+The same gap already existed for two supported paths that never run postinstall at all: `npx museai-acp`
+and `npm install --ignore-scripts`.
+
+So the launcher now fetches the binary itself. `bin/museai-acp.js` and the postinstall share one
+`ensureBinary()`: if the binary is present the launcher does nothing and touches no network; if it is
+missing the launcher downloads it (announcing that once), then spawns it. The postinstall is now an
+optimisation — it fetches the binary early so the first run is instant — rather than the only route.
+
+Verified two ways:
+
+- **Real install with postinstall blocked.** `npm pack` the working tree, `npm install -g <tgz>
+  --ignore-scripts`, confirm the binary is absent, then run the launcher: it printed
+  *"native binary not present yet, downloading it now (one time)"*, fetched the asset, unpacked it and
+  answered `--version`. Before this change that path was the *"native binary is missing"* error.
+- **Regression tests** (`tests/test_npm_launcher.py`): a local server serves the tarball; the launcher
+  must request it and install when the binary is absent, and must make **zero** requests when it is
+  present — so the normal path never acquires a surprise network dependency.
 
 ### Fixed in v0.1.5 — the npm install survived only a perfect network
 
@@ -163,17 +205,18 @@ npx museai-acp --version
 npm install -g museai-acp
 ```
 
-The npm package is a small JS shim plus a postinstall that downloads a self-contained binary for the
-platform from the GitHub Release (Windows/macOS/Linux, x64 and arm64). `bin` points at a JS shim, not
-at the executable, because npm's `bin` is only portable for JS files.
+The npm package is a small JS shim plus a binary that is downloaded from the GitHub Release
+(Windows/macOS/Linux, x64 and arm64). `bin` points at a JS shim, not at the executable, because npm's
+`bin` is only portable for JS files. The shim fetches the binary on first run if it is not there yet,
+so the package works even where install scripts are blocked (see v0.1.6 above).
 
 Four decisions worth knowing about, each from a failure this ran into:
 
 - **onedir, not onefile.** PyInstaller's onefile unpacks 23 MB on *every* start: measured 1157 ms cold
   vs 270 ms for onedir. The tarball ships the executable plus its `_internal/` directory.
 - **A failed download does not fail the install.** A blocked GitHub is common; `npm install` still
-  succeeds and prints the URL and the exact path to drop the binary into. The launcher repeats that
-  message if you then run it.
+  succeeds and prints the URL and the exact path to drop the binary into. The launcher retries the
+  download on first run and repeats that guidance only if it also fails.
 - **Proxies are honoured**, via `npm_config_https_proxy` / `HTTPS_PROXY`, and
   `MUSEAI_ACP_RELEASE_BASE` points the downloader at a mirror.
 - **The byte count is verified before unpacking**, because a truncated download is otherwise
@@ -260,9 +303,9 @@ is ASCII.
   does not need editing for every release.
 
 If you already installed v0.1.0 and ran `print-codeg-config`, that config would not have registered —
-use v0.1.5. The ACP server, transport, pool, parser, tools and security layers are unchanged since
+use v0.1.6. The ACP server, transport, pool, parser, tools and security layers are unchanged since
 v0.1.0; what changed is the CLI and the packaging: the config generator (v0.1.1), login (v0.1.2), proxy
-support (v0.1.3), the npm distribution (v0.1.4) and a resumable binary download (v0.1.5).
+support (v0.1.3), the npm distribution (v0.1.4) and a resumable binary download (v0.1.6).
 
 ## Known limitations
 
