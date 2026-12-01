@@ -137,3 +137,26 @@ jobs:
           path: |
             dist/
             dist-release/
+
+      # Last on purpose. The npm postinstall downloads the tarballs from the GitHub
+      # Release, so publishing to npm before those assets exist would hand the first
+      # installers a 404. A missing secret skips the step rather than failing the
+      # release: the PyPI-style artifacts and the release itself are already out.
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "::warning::NPM_TOKEN is not set - skipping the npm publish"
+            exit 0
+          fi
+          cd npm
+          VERSION=$(python3 -c "import json;print(json.load(open('package.json'))['version'])")
+          if npm view "museai-acp@${VERSION}" version >/dev/null 2>&1; then
+            echo "museai-acp@${VERSION} is already published - nothing to do"
+            exit 0
+          fi
+          echo "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}" > .npmrc
+          npm publish --access public
+          rm -f .npmrc
