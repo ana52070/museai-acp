@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import shutil
@@ -31,6 +32,24 @@ PROG = "museai-acp"
 # --------------------------------------------------------------------------- #
 # logging
 # --------------------------------------------------------------------------- #
+
+
+def _harden_console_encoding() -> None:
+    """Make stdout/stderr unable to raise on a non-UTF-8 console.
+
+    Windows consoles default to a legacy code page (cp1252, cp936, ...) that cannot
+    encode the arrows and dashes these messages use. `print` then raises
+    `UnicodeEncodeError` - which on CI surfaced as the *parent* process failing to
+    decode the child's output, because a half-written line was left behind. Falling
+    back to `backslashreplace` keeps the message readable and, more importantly,
+    keeps a cosmetic character from ever failing a command.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        with contextlib.suppress(ValueError, OSError):
+            reconfigure(errors="backslashreplace")
 
 
 def configure_logging(level: str = "INFO") -> None:
@@ -109,13 +128,13 @@ def cmd_login(config: Config, *, force: bool = False) -> int:
     cookies out of a local browser, which on Windows needs Chrome remote
     debugging and the Node `agent-browser` package. Pasting the cookie works
     everywhere, needs no browser automation, and is verified against the same
-    two endpoints the gateway uses — so success here means the login really works.
+    two endpoints the gateway uses - so success here means the login really works.
     """
     from . import auth
 
     path = config.cookies_file
 
-    print(f"{PROG} login — connect your muse.ai account", file=sys.stderr)
+    print(f"{PROG} login - connect your muse.ai account", file=sys.stderr)
     print(f"Credentials will be written to: {path}\n", file=sys.stderr)
 
     existing = auth.read_existing(path)
@@ -147,7 +166,7 @@ def cmd_login(config: Config, *, force: bool = False) -> int:
         return 1
 
     print(f"Parsed {len(jar.pairs)} cookie(s): {', '.join(jar.names)}", file=sys.stderr)
-    print("Verifying with muse.ai…", file=sys.stderr)
+    print("Verifying with muse.ai...", file=sys.stderr)
 
     try:
         identity = auth.verify(jar)
@@ -161,7 +180,7 @@ def cmd_login(config: Config, *, force: bool = False) -> int:
         _print_login_error(exc)
         return 1
 
-    print(f"\n✓ Logged in — {identity.describe()}", file=sys.stderr)
+    print(f"\nOK. Logged in - {identity.describe()}", file=sys.stderr)
     print(f"  Saved {len(jar.pairs)} cookies to {saved} (mode 0600)", file=sys.stderr)
     print(f"  Check any time:  {PROG} whoami", file=sys.stderr)
     print("  Then in your client, start a session as usual.", file=sys.stderr)
@@ -181,7 +200,7 @@ def cmd_whoami(config: Config) -> int:
 
     print(f"Stored login: {path} ({len(jar.pairs)} cookies: {', '.join(jar.names)})",
           file=sys.stderr)
-    print("Verifying with muse.ai…", file=sys.stderr)
+    print("Verifying with muse.ai...", file=sys.stderr)
     try:
         identity = auth.verify(jar)
     except auth.LoginError as exc:
@@ -190,7 +209,7 @@ def cmd_whoami(config: Config) -> int:
               file=sys.stderr)
         return 1
 
-    print(f"\n✓ {identity.describe()}", file=sys.stderr)
+    print(f"\nOK {identity.describe()}", file=sys.stderr)
     return 0
 
 
@@ -206,7 +225,7 @@ def cmd_logout(config: Config) -> int:
         return 1
 
     if existed:
-        print(f"✓ Removed the stored login at {path}", file=sys.stderr)
+        print(f"OK Removed the stored login at {path}", file=sys.stderr)
     else:
         print(f"No login to remove at {path}.", file=sys.stderr)
     return 0
@@ -239,7 +258,7 @@ def codeg_config(*, mock: bool = False, cwd: str | None = None) -> dict:
     """A Codeg custom-agent spec for this adapter.
 
     Codeg's custom-agent form takes a ``distribution`` with one of three shapes:
-    ``uvx``, ``npx`` or ``binary``. ``binary`` requires an ``archive`` URL —
+    ``uvx``, ``npx`` or ``binary``. ``binary`` requires an ``archive`` URL -
     a bare local ``command`` is rejected by the API with HTTP 422 (``missing
     field `archive` ``), which is exactly what an early version of this
     function emitted. ``uvx`` with a local path preflights clean and is what
@@ -363,6 +382,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _harden_console_encoding()
     parser = build_parser()
     args = parser.parse_args(argv)
 

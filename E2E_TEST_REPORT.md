@@ -175,7 +175,7 @@ they carry no evidence either way.
 `login` has its own end-to-end run that needs no account: a local HTTP server stands in for muse.ai's
 two endpoints and the **real** CLI drives it. `_scratch/login_e2e.py` (run by hand, binds a socket)
 covers paste → verify → save 0600 → `whoami` → refuse-to-clobber → reject-bad-cookie → `logout`, 19
-checks, all passing. The unit suite (`tests/test_auth.py`, 49 tests) covers the same logic plus every
+checks, all passing. The unit suite (`tests/test_auth.py`, 52 tests) covers the same logic plus every
 error branch with a stub HTTP client, so CI runs it on all nine matrix cells.
 
 ### 4a. Graceful EOF shutdown
@@ -280,7 +280,7 @@ Everything else in this report is measured, not assumed.
 ```bash
 uv sync --all-extras
 uv run ruff check .                                        # clean
-uv run pytest -q                                           # 219 passed
+uv run pytest -q                                           # 222 passed
 uv run museai-acp --selftest                               # ok: true (10 pass / 1 skip)
 uv run python scripts/e2e_codeg_browser.py                 # 37 passed / 0 failed
 uv run python _scratch/login_e2e.py                        # 19 checks: login vs a local fake

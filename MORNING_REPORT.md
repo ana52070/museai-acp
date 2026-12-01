@@ -39,7 +39,7 @@
 ```bash
 uv sync --all-extras
 uv run ruff check .                            # All checks passed!
-uv run pytest -q                               # 219 passed in 58.27s
+uv run pytest -q                               # 222 passed in 61.99s
 uv run museai-acp --selftest                   # ok: true  (10 pass / 0 fail / 1 skip)
 uv run python scripts/e2e_codeg_browser.py     # 37 passed, 0 failed, 0 skipped
 uv build                                       # wheel + sdist
@@ -50,7 +50,7 @@ uv build                                       # wheel + sdist
 注意它现在是**真校验**：一旦你登录了，这一项会真的去调 muse.ai；cookie 过期会变成 `fail`（`ok: false`），
 而不是默默 pass。
 
-### 测试分布（219 个）
+### 测试分布（222 个）
 
 | 文件 | 数量 | 覆盖 |
 | :--- | :--- | :--- |
@@ -58,7 +58,7 @@ uv build                                       # wheel + sdist
 | `tests/test_tools_security.py` | 86 | 路径沙箱、命令判定、审批策略、四个工具、diff、截断 |
 | `tests/test_thread_pool.py` | 16 | 池子容量、租借/归还、失败删除重试、关闭清理 |
 | `tests/test_acp_e2e.py` | 24 | 真起进程走 stdio：握手、工具循环、权限、取消、关闭、斜杠命令 |
-| `tests/test_auth.py` | 49 | 登录：四种 cookie 格式解析、在线校验各错误分支、0600 落盘、CLI 三条命令 |
+| `tests/test_auth.py` | 52 | 登录：四种 cookie 格式解析、在线校验各错误分支、0600 落盘、CLI 三条命令 |
 | `tests/test_cli.py` | 8 | `print-codeg-config` 的形状、`--selftest` 的 JSON、stdout/stderr 分离 |
 
 ### CI / Release
@@ -254,7 +254,7 @@ uv publish            # 需要 PyPI token
 | **v0.1.2** | **重写登录功能**（`login` / `whoami` / `logout`）；`--selftest` 的 `muse_login` 改为真校验；修 E2E 脚本把空 transcript 当失败 | 你问「如何登录」，我一查发现原来的 `login` 只是转调 `muse-cli auth export`，在本机直接报 "muse-cli is not on PATH"，而且那条路在 Windows 上本来就得靠 Chrome 远程调试 + agent-browser |
 
 **v0.1.2 与之前版本的 ACP 服务、传输、热池、解析器、工具、安全层代码完全一致**，三次改动全部只落在
-CLI 和发布流程上。测试数：162 → 170（钉配置和发布的坑）→ **219**（49 个登录相关）。
+CLI 和发布流程上。测试数：162 → 170（钉配置和发布的坑）→ **222**（52 个登录相关）。
 
 ### 登录这块具体是怎么重写的
 
@@ -277,6 +277,6 @@ BOM / 零宽字符都认）—— **BOM 那条是真 bug**：PowerShell 管道�
 - 代码按模块拆成 commit，Conventional Commits，无密钥。
 - ACP v1 全方法集齐活，双模式 + 三档审批 + 4 个沙箱工具 + 热池 + 斜杠命令，都有测试。
 - **登录一条命令**：`museai-acp login` 粘一个 cookie，在线校验通过才保存；`whoami` 复查，`logout` 删除。
-- **219** 个单测 + **37** 条 E2E 断言 + **11** 项自检，全绿。
+- **222** 个单测 + **37** 条 E2E 断言 + **11** 项自检，全绿。
 - Codeg 里跑通了「建文件 → 弹权限 → 跑命令 → 汇报」完整闭环，报文和截图都在仓库里。
 - 缺的只有真账号那一哆嗦 —— 命令已经给你写好了，五分钟的事。

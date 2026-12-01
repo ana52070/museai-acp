@@ -2,8 +2,8 @@
 
 The network is never touched: ``verify()`` takes an injectable ``http`` stub, and
 every case below exercises the real parsing, verification and storage logic
-against a fake muse.ai. That covers the branches that matter 鈥?an expired cookie,
-a cookie with no VM, unreachable network 鈥?without an account or outbound access.
+against a fake muse.ai. That covers the branches that matter - an expired cookie,
+a cookie with no VM, unreachable network - without an account or outbound access.
 """
 
 from __future__ import annotations
@@ -118,7 +118,7 @@ def test_parse_netscape_jar() -> None:
 
 
 def test_parse_netscape_httponly_prefix() -> None:
-    """curl marks HttpOnly cookies 鈥?hatch_sess among them 鈥?with this prefix."""
+    """curl marks HttpOnly cookies - hatch_sess among them - with this prefix."""
     line = "#HttpOnly_.muse.ai\tTRUE\t/\tTRUE\t0\thatch_sess\tabc123"
     assert auth.parse_cookies(line).pairs == {"hatch_sess": "abc123"}
 
@@ -473,3 +473,50 @@ def test_help_lists_the_login_commands(config_dir: dict[str, str]) -> None:
     assert result.returncode == 0
     for command in ("login", "logout", "whoami"):
         assert command in result.stdout
+
+
+# --------------------------------------------------------------------------- #
+# encoding: CLI output must survive a non-UTF-8 console
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("io_encoding", ["cp1252", "cp936", "ascii"])
+def test_login_output_is_ascii_so_a_legacy_console_cannot_break_it(
+    config_dir: dict[str, str], io_encoding: str
+) -> None:
+    """Windows consoles on a legacy code page encode em dashes as bytes like 0x97.
+
+    A harness reading the child's output as UTF-8 then raises during decode and
+    gets `stderr = None`, which is exactly how four tests passed on Linux/macOS and
+    failed on the Windows CI runners. The durable fix is for user-facing CLI output
+    to be pure ASCII, so this pins that: run the real CLI under cp1252 and require
+    every byte it writes to be decodable as ASCII.
+    """
+    import subprocess
+
+    script = (
+        "import sys; from museai_acp import auth; "
+        "auth.verify = lambda jar, **kw: auth.Identity(vm_id='vm-9', session_count=3); "
+        "from museai_acp.cli import main; "
+        "sys.exit(main(['login']))"
+    )
+    env = {**os.environ, **config_dir, "PYTHONIOENCODING": io_encoding}
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        # bytes in, bytes out: the point is to inspect raw bytes, not to let
+        # Python decode them for us and hide the problem.
+        input=b"hatch_sess=abc123\n",
+        capture_output=True,
+        env=env,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+    for stream_name, raw in (("stdout", result.stdout), ("stderr", result.stderr)):
+        offenders = sorted({b for b in raw if b > 127})
+        assert not offenders, (
+            f"{stream_name} wrote non-ASCII bytes {offenders} under {io_encoding}; "
+            "a legacy console would encode these outside UTF-8 and break any "
+            f"harness decoding it. Output was: {raw[:200]!r}"
+        )

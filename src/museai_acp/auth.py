@@ -8,7 +8,7 @@ Linux that path needs Chrome remote debugging plus the Node package
 to muse.ai in a local browser. For an ACP adapter spawned by Codeg or Zed that is
 the wrong shape: the user is in a chat client, not a terminal with a debug port.
 
-The gateway only actually needs the session cookie 鈥?``hatch_sess`` 鈥?and
+The gateway only actually needs the session cookie - ``hatch_sess`` - and
 ``muse_cli.gateway.load_cookies`` already accepts a plain ``a=b; c=d`` line, the
 Netscape jar that a browser exports, and a ``{"cookies": {...}}`` JSON object.
 So the whole login can be: paste the cookies, verify them against the two HTTP
@@ -18,12 +18,12 @@ What is verified, not assumed
 -----------------------------
 ``verify()`` makes the same two calls ``Gateway.__init__`` makes:
 
-* ``POST https://muse.ai/api/auth/check`` 鈫?an ``access_token``, or a 401/403
+* ``POST https://muse.ai/api/auth/check`` -> an ``access_token``, or a 401/403
   meaning the cookie is dead;
-* ``GET  https://muse.ai/api/session``    鈫?the ``vm_id`` of the personal VM.
+* ``GET  https://muse.ai/api/session`` -> the ``vm_id`` of the personal VM.
 
 If both succeed the cookie is provably usable, so a "log in" that reports success
-is not a promise 鈥?it is a fact. Nothing here writes the file until verification
+is not a promise - it is a fact. Nothing here writes the file until verification
 passes, so a failed attempt can never clobber a working login.
 
 Credential hygiene
@@ -55,9 +55,9 @@ COOKIE_DOMAIN = "muse.ai"
 # print advice; never read from, because reading them is exactly the thing that
 # needs a debug port.
 BROWSER_HINTS = (
-    ("Chrome / Edge / Brave", "F12 鈫?Application 鈫?Cookies 鈫?https://muse.ai"),
-    ("Firefox", "F12 鈫?Storage 鈫?Cookies 鈫?https://muse.ai"),
-    ("Safari", "Develop 鈫?Show Web Inspector 鈫?Storage 鈫?Cookies"),
+    ("Chrome / Edge / Brave", "F12 -> Application -> Cookies -> https://muse.ai"),
+    ("Firefox", "F12 -> Storage -> Cookies -> https://muse.ai"),
+    ("Safari", "Develop -> Show Web Inspector -> Storage -> Cookies"),
 )
 
 
@@ -124,7 +124,7 @@ def parse_cookies(raw: str) -> CookieJar:
 
     Three shapes are accepted, matching ``muse_cli.gateway.load_cookies``:
 
-    * ``hatch_sess=abc; datr=def`` 鈥?a ``Cookie:`` header value (most common:
+    * ``hatch_sess=abc; datr=def`` - a ``Cookie:`` header value (most common:
       DevTools and the Network panel both hand you this);
     * a Netscape jar (what a "export cookies" browser extension writes);
     * ``{"cookies": {"hatch_sess": "abc"}}`` or a flat JSON object.
@@ -244,8 +244,8 @@ def _parse_json(text: str) -> CookieJar:
     # Accept both {"cookies": {...}} and a flat {"hatch_sess": "..."} object.
     raw = data["cookies"] if isinstance(data.get("cookies"), dict) else data
 
-    # Cookie values are always strings. Anything else 鈥?numbers, lists, nested
-    # objects 鈥?means this is some other JSON, not a cookie export, and keeping it
+    # Cookie values are always strings. Anything else - numbers, lists, nested
+    # objects - means this is some other JSON, not a cookie export, and keeping it
     # would put junk in the cookie file. muse-cli's own parser only reads strings
     # back anyway.
     pairs = {
@@ -274,8 +274,8 @@ def paste_instructions() -> str:
     return (
         "How to get your cookie:\n"
         "  1. Open https://muse.ai in a browser and log in.\n"
-        "  2. Open DevTools (F12) 鈫?Application 鈫?Cookies 鈫?https://muse.ai\n"
-        f"  3. Find `{REQUIRED_COOKIE}` and copy its value 鈥?or select the whole\n"
+        "  2. Open DevTools (F12) -> Application -> Cookies -> https://muse.ai\n"
+        f"  3. Find `{REQUIRED_COOKIE}` and copy its value - or select the whole\n"
         "     cookie list and copy it as one `a=b; c=d` string.\n"
         "\n"
         "Paste it below. Nothing is echoed, and nothing is saved until muse.ai\n"
@@ -317,7 +317,7 @@ def verify(
 
     Mirrors ``muse_cli.gateway``: ``auth/check`` mints an access token, then
     ``api/session`` resolves the personal VM. Doing the first two calls and
-    stopping is deliberate 鈥?opening the Noise WebSocket would wake the VM and is
+    stopping is deliberate - opening the Noise WebSocket would wake the VM and is
     unnecessary to know whether a cookie is valid.
 
     ``http`` lets a test inject a stub with ``post``/``get``; production passes

@@ -396,7 +396,7 @@ def _check_muse_cli(report: Report, config: Config) -> None:
         except auth.LoginError as exc:
             report.add("muse_login", False, f"stored login did not verify: {exc}")
         else:
-            report.add("muse_login", True, f"logged in — {identity.describe()}")
+            report.add("muse_login", True, f"logged in - {identity.describe()}")
     else:
         report.add(
             "muse_login",
