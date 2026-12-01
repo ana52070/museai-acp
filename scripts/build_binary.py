@@ -21,7 +21,9 @@ Three things need explicit handling, all learned from the failure modes:
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -105,9 +107,18 @@ def smoke(exe: Path) -> bool:
     """The binary must answer --version and survive --selftest."""
     print(f"\nsmoke testing {exe} ({exe.stat().st_size / 1e6:.1f} MB)")
 
+    # PyInstaller does not always set the executable bit on POSIX, and CI runners
+    # are stricter than a local shell; without this the smoke test fails with
+    # PermissionError rather than anything to do with the build.
+    if os.name == "posix":
+        try:
+            exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        except OSError as exc:
+            print(f"  could not chmod +x: {exc}")
+
     version = subprocess.run([str(exe), "--version"], capture_output=True, text=True,
                              timeout=180, check=False)
-    print(f"  --version -> {version.returncode}: {version.stdout.strip() or version.stderr.strip()[:120]}")
+    print(f"  --version -> {version.returncode}: {version.stdout.strip() or version.stderr.strip()[:200]}")
     if version.returncode != 0:
         return False
 

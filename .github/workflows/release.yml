@@ -24,9 +24,10 @@ jobs:
         include:
           - os: windows-latest
             platform: windows-x86_64
+          # macos-13 is the last Intel image GitHub offers; macos-latest is arm64.
           - os: macos-13
             platform: darwin-x86_64
-          - os: macos-latest
+          - os: macos-14
             platform: darwin-aarch64
           - os: ubuntu-latest
             platform: linux-x86_64
