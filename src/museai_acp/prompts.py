@@ -132,6 +132,10 @@ Wait for results before issuing calls that depend on them.
   the exact fix (ambiguous match, missing path, malformed JSON).
 - Keep pre-tool status text to at most one short sentence and ALWAYS follow it
   immediately with `<muse_tool>` tag(s) in the same turn.
+- Before your final answer, re-read the user's request item by item and verify
+  every deliverable. If anything is still missing, say so explicitly and list
+  it. Do not declare the whole task complete merely because the existing tests
+  pass.
 """
 
 LOCAL_CODING_MODE_DESCRIPTION = (

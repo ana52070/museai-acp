@@ -2104,3 +2104,434 @@ async def test_help_lists_five_local_tools(agent_setup):
     for tool in ("list_files", "read_file", "search_files", "edit_file", "run_shell"):
         assert f"- `{tool}`:" in text
     assert "overwrite=true" in text
+
+# --------------------------------------------------------------------------- #
+# Round 3: cancellation lifecycle hardening
+# --------------------------------------------------------------------------- #
+
+
+def _assert_cancelled_tool_terminal(client, tool_call_id, response, session) -> int:
+    updates = [
+        u for u in client.updates
+        if getattr(u, "tool_call_id", None) == tool_call_id
+    ]
+    terminal_indices = [
+        i for i, u in enumerate(updates)
+        if u.status in {"completed", "failed"}
+    ]
+
+    assert len(terminal_indices) == 1
+    terminal_index = terminal_indices[0]
+    terminal = updates[terminal_index]
+
+    assert terminal.status == "failed"
+    assert terminal_index == len(updates) - 1
+    assert "Cancelled by user." in terminal.content[0].content.text
+    assert terminal.raw_output["ok"] is False
+    assert response.stop_reason == "cancelled"
+    assert session.busy is False
+    return terminal_index
+
+
+def _is_pid_alive(pid: int) -> bool:
+    import ctypes
+    import os
+
+    if os.name == "nt":
+        k32 = ctypes.windll.kernel32
+        handle = k32.OpenProcess(0x100000, False, pid)
+        if not handle:
+            return False
+        try:
+            return k32.WaitForSingleObject(handle, 0) == 0x102
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_mode", ["session_cancel", "task_cancel"])
+async def test_cancel_streaming_shell_emits_one_terminal_and_returns_cancelled(
+    agent_setup, tmp_path, monkeypatch, cancel_mode
+):
+    import acp
+
+    from museai_acp import tools
+    from museai_acp.security import ApprovalMode
+
+    pid_file = tmp_path / "child.pid"
+    script = tmp_path / "stream_loop.py"
+    script.write_text(
+        "import os, pathlib, time\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "for i in range(200):\n"
+        "    print(f'tick-{i}', flush=True)\n"
+        "    time.sleep(0.1)\n",
+        encoding="utf-8",
+    )
+
+    spawned_procs = []
+    real_popen = tools.subprocess.Popen
+
+    def spy_popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        spawned_procs.append(proc)
+        return proc
+
+    reader_threads = []
+    real_thread = tools.threading.Thread
+
+    def spy_thread(*args, **kwargs):
+        t = real_thread(*args, **kwargs)
+        target = kwargs.get("target")
+        if target is not None and getattr(target, "__name__", "") == "read_stream":
+            reader_threads.append(t)
+        return t
+
+    monkeypatch.setattr(tools.subprocess, "Popen", spy_popen)
+    monkeypatch.setattr(tools.threading, "Thread", spy_thread)
+
+    agent, session, upstream, client = agent_setup
+    session.approval = ApprovalMode.AUTO
+    _install_scripted_upstream(
+        upstream,
+        [
+            _tool_tag("run_shell", command=f'"{sys.executable}" -u "{script}"'),
+            "Should not reach second round.",
+        ],
+    )
+
+    in_progress_with_content = asyncio.Event()
+    original_update = client.session_update
+
+    async def watching_update(**kwargs):
+        update = kwargs["update"]
+        await original_update(**kwargs)
+        if (
+            isinstance(update, acp.schema.ToolCallProgress)
+            and update.status == "in_progress"
+            and update.content
+            and update.content[0].content.text
+        ):
+            in_progress_with_content.set()
+
+    client.session_update = watching_update
+
+    prompt_task = asyncio.create_task(
+        agent.prompt(session.session_id, [{"type": "text", "text": "stream"}])
+    )
+    await asyncio.wait_for(in_progress_with_content.wait(), 10)
+
+    if cancel_mode == "session_cancel":
+        await agent.cancel(session.session_id)
+    else:
+        prompt_task.cancel()
+
+    response = await asyncio.wait_for(prompt_task, 10)
+
+    starts = [u for u in client.updates if isinstance(u, acp.schema.ToolCallStart)]
+    assert len(starts) == 1
+    tool_call_id = starts[0].tool_call_id
+
+    terminal_index = _assert_cancelled_tool_terminal(client, tool_call_id, response, session)
+    tool_updates = [
+        u for u in client.updates
+        if getattr(u, "tool_call_id", None) == tool_call_id
+    ]
+    progress_indices = [
+        i for i, u in enumerate(tool_updates)
+        if isinstance(u, acp.schema.ToolCallProgress) and u.status == "in_progress"
+    ]
+    assert progress_indices and max(progress_indices) < terminal_index
+
+    assert spawned_procs
+    assert all(p.poll() is not None for p in spawned_procs)
+    recorded_pids = {p.pid for p in spawned_procs}
+    assert pid_file.exists()
+    recorded_pids.add(int(pid_file.read_text(encoding="utf-8").strip()))
+    assert all(not _is_pid_alive(pid) for pid in recorded_pids)
+
+    assert len(reader_threads) == 2
+    assert all(not t.is_alive() for t in reader_threads)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_dispatch_drains_progress_before_terminal(agent_setup, monkeypatch):
+    import acp
+
+    from museai_acp import acp_server
+    from museai_acp.security import ApprovalMode
+    from museai_acp.transport import Cancelled
+
+    agent, session, upstream, client = agent_setup
+    session.approval = ApprovalMode.AUTO
+    _install_scripted_upstream(
+        upstream,
+        [_tool_tag("run_shell", command="echo hi")],
+    )
+
+    progress_started = asyncio.Event()
+    release_progress = asyncio.Event()
+    worker_finally_ran = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    async def blocking_update(**kwargs):
+        update = kwargs["update"]
+        if (
+            isinstance(update, acp.schema.ToolCallProgress)
+            and update.status == "in_progress"
+            and update.content
+        ):
+            progress_started.set()
+            await release_progress.wait()
+        client.updates.append(update)
+
+    client.session_update = blocking_update
+
+    def fake_dispatch(cwd, name, arguments, *, config, cancel_event, on_output=None):
+        assert on_output is not None
+        on_output("partial-snapshot")
+        try:
+            assert cancel_event.wait(5)
+            raise Cancelled()
+        finally:
+            loop.call_soon_threadsafe(worker_finally_ran.set)
+
+    monkeypatch.setattr(acp_server, "dispatch_tool", fake_dispatch)
+
+    prompt_task = asyncio.create_task(
+        agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
+    )
+    await asyncio.wait_for(progress_started.wait(), 5)
+    await agent.cancel(session.session_id)
+    await asyncio.wait_for(worker_finally_ran.wait(), 5)
+    await asyncio.sleep(0.02)
+
+    assert not prompt_task.done()
+    assert not any(
+        getattr(u, "status", None) in {"completed", "failed"}
+        for u in client.updates
+    )
+
+    release_progress.set()
+    response = await asyncio.wait_for(prompt_task, 5)
+
+    starts = [u for u in client.updates if isinstance(u, acp.schema.ToolCallStart)]
+    assert len(starts) == 1
+    _assert_cancelled_tool_terminal(client, starts[0].tool_call_id, response, session)
+    assert worker_finally_ran.is_set()
+
+
+@pytest.mark.asyncio
+async def test_task_cancel_waits_for_worker_and_progress_cleanup(agent_setup, monkeypatch):
+    import acp
+
+    from museai_acp import acp_server
+    from museai_acp.security import ApprovalMode
+    from museai_acp.tools import ToolResult
+
+    agent, session, upstream, client = agent_setup
+    session.approval = ApprovalMode.AUTO
+    _install_scripted_upstream(
+        upstream,
+        [_tool_tag("run_shell", command="echo slow")],
+    )
+
+    dispatch_started = asyncio.Event()
+    cancel_seen = asyncio.Event()
+    release_worker = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def fake_dispatch(cwd, name, arguments, *, config, cancel_event, on_output=None):
+        assert on_output is not None
+        loop.call_soon_threadsafe(dispatch_started.set)
+        assert cancel_event.wait(5)
+        on_output("worker-cancelling")
+        loop.call_soon_threadsafe(cancel_seen.set)
+        assert release_worker.wait(5)
+        return ToolResult(ok=False, output="worker aborted", meta={"cancelled": True})
+
+    monkeypatch.setattr(acp_server, "dispatch_tool", fake_dispatch)
+
+    prompt_task = asyncio.create_task(
+        agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
+    )
+    await asyncio.wait_for(dispatch_started.wait(), 5)
+
+    prompt_task.cancel()
+    await asyncio.wait_for(cancel_seen.wait(), 5)
+    prompt_task.cancel()
+    await asyncio.sleep(0.02)
+
+    assert not prompt_task.done()
+    tool_task = next(
+        (t for t in asyncio.all_tasks() if t.get_name() == f"tool-{session.session_id}"),
+        None,
+    )
+    assert tool_task is not None and not tool_task.done()
+
+    release_worker.set()
+    response = await asyncio.wait_for(prompt_task, 5)
+
+    assert tool_task.done()
+    starts = [u for u in client.updates if isinstance(u, acp.schema.ToolCallStart)]
+    assert len(starts) == 1
+    _assert_cancelled_tool_terminal(client, starts[0].tool_call_id, response, session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_mode", ["session_cancel", "task_cancel", "domain_cancel"])
+async def test_cancel_non_shell_tool_emits_one_terminal(agent_setup, monkeypatch, cancel_mode):
+    import acp
+
+    from museai_acp import acp_server
+    from museai_acp.tools import ToolResult
+    from museai_acp.transport import Cancelled
+
+    agent, session, upstream, client = agent_setup
+    _install_scripted_upstream(
+        upstream,
+        [_tool_tag("read_file", path="a.txt")],
+    )
+
+    dispatch_started = asyncio.Event()
+    cancel_reached = threading.Event()
+    worker_exited = threading.Event()
+    seen_on_output = []
+    loop = asyncio.get_running_loop()
+
+    def fake_dispatch(cwd, name, arguments, *, config, cancel_event, on_output=None):
+        seen_on_output.append(on_output)
+        loop.call_soon_threadsafe(dispatch_started.set)
+        try:
+            if cancel_event.wait(5):
+                cancel_reached.set()
+            if cancel_mode == "domain_cancel":
+                raise Cancelled()
+            return ToolResult(ok=True, output="file contents")
+        finally:
+            worker_exited.set()
+
+    monkeypatch.setattr(acp_server, "dispatch_tool", fake_dispatch)
+
+    prompt_task = asyncio.create_task(
+        agent.prompt(session.session_id, [{"type": "text", "text": "read"}])
+    )
+    await asyncio.wait_for(dispatch_started.wait(), 5)
+
+    if cancel_mode == "task_cancel":
+        prompt_task.cancel()
+    else:
+        await agent.cancel(session.session_id)
+
+    response = await asyncio.wait_for(prompt_task, 5)
+
+    assert seen_on_output == [None]
+    assert cancel_reached.is_set()
+    assert worker_exited.is_set()
+    starts = [u for u in client.updates if isinstance(u, acp.schema.ToolCallStart)]
+    assert len(starts) == 1
+    _assert_cancelled_tool_terminal(client, starts[0].tool_call_id, response, session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_mode", ["session_cancel", "task_cancel"])
+async def test_cancel_between_rounds_returns_cancelled_without_extra_tool(
+    agent_setup, tmp_path, cancel_mode
+):
+    import acp
+
+    from museai_acp.transport import Cancelled, ReplyChunk, SendResult
+
+    (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
+    agent, session, upstream, client = agent_setup
+    second_send_started = asyncio.Event()
+    call_count = 0
+
+    async def scripted_send(tid, text, *, on_chunk, cancel):
+        nonlocal call_count
+        call_count += 1
+        upstream.sent.append(text)
+        if call_count == 1:
+            reply = _tool_tag("read_file", path="a.txt")
+            on_chunk(ReplyChunk(reply))
+            return SendResult(reply, tid)
+        second_send_started.set()
+        await cancel.wait()
+        raise Cancelled()
+
+    upstream.send = scripted_send
+
+    prompt_task = asyncio.create_task(
+        agent.prompt(session.session_id, [{"type": "text", "text": "read a.txt"}])
+    )
+    await asyncio.wait_for(second_send_started.wait(), 5)
+
+    if cancel_mode == "session_cancel":
+        await agent.cancel(session.session_id)
+    else:
+        prompt_task.cancel()
+
+    response = await asyncio.wait_for(prompt_task, 5)
+
+    starts = [u for u in client.updates if isinstance(u, acp.schema.ToolCallStart)]
+    assert len(starts) == 1
+    first_id = starts[0].tool_call_id
+    first_terminals = [
+        u for u in client.updates
+        if getattr(u, "tool_call_id", None) == first_id
+        and u.status in {"completed", "failed"}
+    ]
+    assert len(first_terminals) == 1
+    assert first_terminals[0].status == "completed"
+    assert response.stop_reason == "cancelled"
+    assert session.busy is False
+
+
+@pytest.mark.asyncio
+async def test_prompt_after_cancel_starts_with_fresh_turn_state(agent_setup, tmp_path):
+    from museai_acp.transport import Cancelled, ReplyChunk, SendResult
+
+    (tmp_path / "a.txt").write_text("fresh-payload\n", encoding="utf-8")
+    agent, session, upstream, _ = agent_setup
+    first_send_started = asyncio.Event()
+    seen_cancels = []
+
+    async def send_turn1(tid, text, *, on_chunk, cancel):
+        seen_cancels.append((cancel, cancel.is_set()))
+        first_send_started.set()
+        await cancel.wait()
+        raise Cancelled()
+
+    upstream.send = send_turn1
+    turn1_task = asyncio.create_task(
+        agent.prompt(session.session_id, [{"type": "text", "text": "turn 1"}])
+    )
+    await asyncio.wait_for(first_send_started.wait(), 5)
+    old_cancel = session.cancel
+    await agent.cancel(session.session_id)
+    r1 = await asyncio.wait_for(turn1_task, 5)
+    assert r1.stop_reason == "cancelled"
+    assert old_cancel.is_set()
+    assert session.busy is False
+
+    async def send_turn2(tid, text, *, on_chunk, cancel):
+        seen_cancels.append((cancel, cancel.is_set()))
+        reply = "Fresh turn done."
+        on_chunk(ReplyChunk(reply))
+        return SendResult(reply, tid)
+
+    upstream.send = send_turn2
+    r2 = await agent.prompt(session.session_id, [{"type": "text", "text": "turn 2"}])
+
+    assert r2.stop_reason == "end_turn"
+    assert session.busy is False
+    assert session.cancel is not old_cancel
+    assert not session.cancel.is_set()
+    assert seen_cancels[1] == (session.cancel, False)

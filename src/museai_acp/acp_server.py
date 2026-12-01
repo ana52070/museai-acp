@@ -55,7 +55,7 @@ from .security import (
     should_auto_approve,
 )
 from .thread_pool import WarmThreadPool
-from .tools import TOOL_NAMES, dispatch_tool
+from .tools import TOOL_NAMES, ToolResult, dispatch_tool
 from .transport import AuthRequired, Cancelled, ReplyChunk, Upstream, UpstreamError
 
 log = logging.getLogger("museai_acp.server")
@@ -452,7 +452,8 @@ class MuseAIAgent(Agent):
                 await self._run_local_turn(session, text, cancel)
             return acp.PromptResponse(stop_reason="end_turn")
 
-        except Cancelled:
+        except (Cancelled, asyncio.CancelledError):
+            session.cancel.set()
             log.info("prompt cancelled id=%s", session_id)
             return acp.PromptResponse(stop_reason="cancelled")
 
@@ -767,6 +768,28 @@ class MuseAIAgent(Agent):
         return results
 
     async def _execute_one(self, session: Session, call: ToolCall) -> str:
+        execution = asyncio.create_task(
+            self._execute_one_inner(session, call),
+            name=f"tool-{session.session_id}",
+        )
+        task_cancelled = False
+
+        while True:
+            try:
+                result = await asyncio.shield(execution)
+                break
+            except asyncio.CancelledError:
+                session.cancel.set()
+                task_cancelled = True
+                if execution.cancelled():
+                    raise Cancelled() from None
+
+        if task_cancelled:
+            raise Cancelled()
+
+        return result
+
+    async def _execute_one_inner(self, session: Session, call: ToolCall) -> str:
         # A parser-level failure: tell the model how to fix it, run nothing.
         if any(note.startswith("PARSE_ERROR:") for note in call.notes):
             message = "; ".join(note.split("PARSE_ERROR: ", 1)[-1] for note in call.notes)
@@ -793,7 +816,14 @@ class MuseAIAgent(Agent):
         )
 
         # 2. gate it
-        approved, denial_reason = await self._gate(session, call, tool_call_id, kind)
+        try:
+            approved, denial_reason = await self._gate(
+                session, call, tool_call_id, kind
+            )
+        except Cancelled:
+            session.cancel.set()
+            approved = False
+            denial_reason = "Cancelled by user."
         if not approved:
             await self._update(
                 session.session_id,
@@ -877,6 +907,13 @@ class MuseAIAgent(Agent):
                 ),
             )
             session.tool_executions += 1
+        except Cancelled:
+            cancel.set()
+            result = ToolResult(
+                False,
+                "Cancelled by user.",
+                meta={"cancelled": True},
+            )
         finally:
             try:
                 cancel_flag.set()
@@ -895,6 +932,16 @@ class MuseAIAgent(Agent):
                 loop.call_soon_threadsafe(finish_progress)
                 await barrier
                 await progress_task
+
+        if cancel.is_set():
+            output = "Cancelled by user."
+            if result.output and result.output != output:
+                output += "\n" + result.output
+            result = ToolResult(
+                False,
+                output,
+                meta={**result.meta, "cancelled": True},
+            )
 
         # 4. report
         await self._update(
