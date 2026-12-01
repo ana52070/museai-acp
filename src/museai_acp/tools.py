@@ -1,4 +1,4 @@
-"""The four local atomic tools, their result types, and diff generation.
+"""The local atomic tools, their result types, and diff generation.
 
 Scope is deliberately narrow: enough to configure an environment and do light
 coding, and nothing that can exfiltrate data or reach the network on its own.
@@ -6,18 +6,23 @@ coding, and nothing that can exfiltrate data or reach the network on its own.
 Tools:
     list_files(path, max_depth)
     read_file(path, start_line, end_line)
+    search_files(pattern, path, glob, regex, case_sensitive, max_results)
     edit_file(path, old_text, new_text, create_if_missing)
     run_shell(command, timeout_sec)
 """
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import difflib
+import fnmatch
 import os
+import re
 import subprocess
 import tempfile
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -149,11 +154,11 @@ def list_files(cwd: str, path: str = ".", max_depth: int = 3, *,
 # --------------------------------------------------------------------------- #
 
 
-def read_file(cwd: str, path: str, start_line: int = 1, end_line: int = 200, *,
+def read_file(cwd: str, path: str, start_line: int = 1, end_line: int = 400, *,
               config: Config | None = None) -> ToolResult:
     """Read a UTF-8 text file with 1-based line numbers."""
     allow_outside = bool(config and config.allow_outside_cwd)
-    byte_limit = config.read_limit_bytes if config else 64 * 1024
+    byte_limit = config.read_limit_bytes if config else 128 * 1024
 
     try:
         target = resolve_in_workspace(cwd, path, allow_outside=allow_outside)
@@ -191,7 +196,7 @@ def read_file(cwd: str, path: str, start_line: int = 1, end_line: int = 200, *,
     lines = text.splitlines()
     total = len(lines)
     start = max(1, int(start_line or 1))
-    end = int(end_line or (start + 199))
+    end = int(end_line or (start + 399))
     if end < start:
         end = start
     end = min(end, total) if total else 0
@@ -220,6 +225,91 @@ def read_file(cwd: str, path: str, start_line: int = 1, end_line: int = 200, *,
     )
 
 
+def search_files(
+    cwd: str,
+    pattern: str,
+    path: str = ".",
+    *,
+    glob: str | None = None,
+    regex: bool = False,
+    case_sensitive: bool = False,
+    max_results: int = 50,
+    config: Config | None = None,
+) -> ToolResult:
+    """Search bounded text files inside the workspace without a subprocess."""
+    if not pattern:
+        return ToolResult(False, "pattern must not be empty")
+    allow_outside = bool(config and config.allow_outside_cwd)
+    try:
+        root = resolve_in_workspace(cwd, path, allow_outside=allow_outside)
+    except SandboxError as exc:
+        return ToolResult(False, str(exc))
+    if not root.exists():
+        return ToolResult(False, f"path does not exist: {path}")
+    try:
+        compiled = re.compile(pattern, 0 if case_sensitive else re.IGNORECASE) if regex else None
+    except re.error as exc:
+        return ToolResult(False, f"invalid regex: {exc}")
+    needle = pattern if case_sensitive else pattern.casefold()
+    limit = max(1, min(int(max_results), 200))
+    matches: list[str] = []
+    files_searched = 0
+    truncated = False
+
+    def candidates():
+        if root.is_file():
+            yield root
+            return
+        for directory, dirs, filenames in os.walk(root, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if d not in IGNORED_DIRS)
+            if not allow_outside:
+                safe_dirs = []
+                for name in dirs:
+                    try:
+                        resolve_in_workspace(cwd, Path(directory) / name)
+                    except SandboxError:
+                        continue
+                    safe_dirs.append(name)
+                dirs[:] = safe_dirs
+            for name in sorted(filenames):
+                yield Path(directory) / name
+
+    for entry in candidates():
+        try:
+            if not allow_outside:
+                resolve_in_workspace(cwd, entry)
+            rel = Path(os.path.relpath(entry, Path(cwd).resolve())).as_posix()
+            if glob and not (fnmatch.fnmatch(rel, glob) or fnmatch.fnmatch(entry.name, glob)):
+                continue
+            if not entry.is_file() or entry.stat().st_size > 1024 * 1024:
+                continue
+            with entry.open("rb") as stream:
+                raw = stream.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024 or b"\x00" in raw[:4096]:
+                continue
+        except (SandboxError, OSError, ValueError):
+            continue
+        files_searched += 1
+        for line_no, line in enumerate(raw.decode("utf-8", errors="replace").splitlines(), 1):
+            found = compiled.search(line) if compiled else needle in (line if case_sensitive else line.casefold())
+            if not found:
+                continue
+            clipped = line[:240] + "..." if len(line) > 240 else line
+            matches.append(f"{rel}:{line_no}: {clipped}")
+            if len(matches) >= limit:
+                truncated = True
+                break
+        if truncated:
+            break
+    meta = {"matches": len(matches), "files_searched": files_searched, "truncated": truncated}
+    if not matches:
+        return ToolResult(True, f"no matches for {pattern!r} in {path}", meta=meta)
+    output = "\n".join(matches)
+    if truncated:
+        output += "\n... (search truncated; narrow the pattern or path)"
+    return ToolResult(True, output, meta=meta)
+
+
 # --------------------------------------------------------------------------- #
 # 3. edit_file
 # --------------------------------------------------------------------------- #
@@ -242,7 +332,9 @@ def make_unified_diff(old: str, new: str, path: str, *, context: int = 3) -> str
 
 
 def edit_file(cwd: str, path: str, old_text: str = "", new_text: str = "",
-              create_if_missing: bool = False, *, config: Config | None = None
+              create_if_missing: bool = False, *,
+              edits: list[dict[str, str]] | None = None, overwrite: bool = False,
+              config: Config | None = None
               ) -> ToolResult:
     """Replace ``old_text`` with ``new_text``, or create the file.
 
@@ -256,7 +348,17 @@ def edit_file(cwd: str, path: str, old_text: str = "", new_text: str = "",
     except SandboxError as exc:
         return ToolResult(False, str(exc))
 
+    if edits is not None:
+        if not isinstance(edits, list):
+            return ToolResult(False, "edits must be a list")
+        for idx, hunk in enumerate(edits, 1):
+            if (not isinstance(hunk, dict) or not isinstance(hunk.get("old_text"), str)
+                    or not hunk["old_text"] or not isinstance(hunk.get("new_text"), str)):
+                return ToolResult(False, f"invalid edit hunk #{idx}: expected non-empty old_text and string new_text")
+
     exists = target.exists()
+    if edits and not exists:
+        return ToolResult(False, f"{path} does not exist; edits require an existing file")
     if exists and target.is_dir():
         return ToolResult(False, f"{path} is a directory")
 
@@ -280,31 +382,40 @@ def edit_file(cwd: str, path: str, old_text: str = "", new_text: str = "",
         except OSError as exc:
             return ToolResult(False, f"cannot read {path}: {exc}")
 
-        if not old_text:
-            return ToolResult(
-                False,
-                "old_text is empty but the file exists. Refusing to overwrite a whole "
-                "file implicitly; pass the exact text to replace, or delete it first.",
-            )
+        if edits:
+            working = before
+            for idx, hunk in enumerate(edits, 1):
+                occurrences = working.count(hunk["old_text"])
+                if occurrences != 1:
+                    return ToolResult(False, f"edit hunk #{idx}: old_text occurs {occurrences} times in {path}; expected exactly one match")
+                working = working.replace(hunk["old_text"], hunk["new_text"], 1)
+            new_content = working
+        else:
+            if not old_text and not overwrite:
+                return ToolResult(
+                    False,
+                    "old_text is empty but the file exists. Refusing to overwrite a whole "
+                    "file implicitly; pass the exact text to replace, or delete it first.",
+                )
 
-        occurrences = before.count(old_text)
-        if occurrences == 0:
-            return ToolResult(
-                False,
-                f"old_text was not found in {path}. Read the file again and copy the "
-                "exact text, including indentation.",
-            )
-        if occurrences > 1:
-            return ToolResult(
-                False,
-                f"old_text appears {occurrences} times in {path}; include more "
-                "surrounding context so the replacement is unique.",
-            )
-        new_content = before.replace(old_text, new_text, 1)
-
+            occurrences = before.count(old_text) if old_text else 1
+            if occurrences == 0:
+                return ToolResult(
+                    False,
+                    f"old_text was not found in {path}. Read the file again and copy the "
+                    "exact text, including indentation.",
+                )
+            if occurrences > 1:
+                return ToolResult(
+                    False,
+                    f"old_text appears {occurrences} times in {path}; include more "
+                    "surrounding context so the replacement is unique.",
+                )
+            new_content = before.replace(old_text, new_text, 1) if old_text else new_text
+    meta = {"created": not exists, "path": str(target), "before": before, "after": new_content}
     diff = make_unified_diff(before, new_content, path)
     if not diff:
-        return ToolResult(True, f"{path} already matches the requested content; no change")
+        return ToolResult(True, f"{path} already matches the requested content; no change", meta=meta)
 
     tmp = None
     try:
@@ -325,7 +436,7 @@ def edit_file(cwd: str, path: str, old_text: str = "", new_text: str = "",
         True,
         f"{action} {path} (+{_count(diff, '+')} -{_count(diff, '-')} lines)",
         diff=diff,
-        meta={"created": not exists, "path": str(target)},
+        meta=meta,
     )
 
 
@@ -354,7 +465,8 @@ class ShellOutcome:
 
 def run_shell(cwd: str, command: str, timeout_sec: int | None = None, *,
               config: Config | None = None,
-              cancel_event: threading.Event | None = None) -> ToolResult:
+              cancel_event: threading.Event | None = None,
+              on_output: Callable[[str], None] | None = None) -> ToolResult:
     """Run a shell command inside the workspace with a hard timeout.
 
     stdout and stderr are combined and truncated head+tail so a runaway command
@@ -363,7 +475,7 @@ def run_shell(cwd: str, command: str, timeout_sec: int | None = None, *,
     if not command or not command.strip():
         return ToolResult(False, "command must not be empty")
 
-    cap = config.shell_timeout_sec if config else 60
+    cap = config.shell_timeout_sec if config else 120
     output_limit = config.shell_output_limit if config else 8000
     timeout = max(1, min(int(timeout_sec or cap), cap))
 
@@ -397,11 +509,21 @@ def run_shell(cwd: str, command: str, timeout_sec: int | None = None, *,
     timed_out = False
     cancelled = False
     outputs: list[list[str]] = [[], []]
+    output_lock = threading.Lock()
+    output_length = 0
 
     def read_stream(stream, chunks):
+        nonlocal output_length
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         try:
-            while chunk := stream.read(4096):
-                chunks.append(chunk)
+            while raw := stream.buffer.read1(4096):
+                chunk = decoder.decode(raw)
+                with output_lock:
+                    chunks.append(chunk)
+                    output_length += len(raw)
+            tail = decoder.decode(b"", final=True)
+            with output_lock:
+                chunks.append(tail)
         except (OSError, ValueError):
             pass
         finally:
@@ -412,8 +534,24 @@ def run_shell(cwd: str, command: str, timeout_sec: int | None = None, *,
     for reader in readers:
         reader.start()
     deadline = started + timeout
+    last_callback = started
+    reported_length = 0
     try:
         while True:
+            now = time.monotonic()
+            snapshot = None
+            with output_lock:
+                elapsed = now - last_callback
+                if (on_output is not None and output_length > reported_length
+                        and elapsed >= (0.3 if reported_length == 0 else 1.0)):
+                    snapshot = "\n".join("".join(chunks) for chunks in outputs)
+                    reported_length = output_length
+                    last_callback = now
+            if snapshot is not None:
+                try:  # noqa: SIM105 - keep the requested callback exception guard explicit
+                    on_output(truncate_middle(snapshot, 4000))
+                except Exception:  # noqa: BLE001 - progress callbacks must not fail a tool
+                    pass
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
                 _kill_tree(proc)
@@ -434,7 +572,8 @@ def run_shell(cwd: str, command: str, timeout_sec: int | None = None, *,
         for reader in readers:
             reader.join(timeout=0.5)
 
-    stdout, stderr = ("".join(chunks) for chunks in outputs)
+    with output_lock:
+        stdout, stderr = ("".join(chunks) for chunks in outputs)
 
     duration = time.monotonic() - started
     code = proc.returncode
@@ -515,7 +654,7 @@ def _kill_tree(proc: subprocess.Popen) -> None:
 # registry / dispatch
 # --------------------------------------------------------------------------- #
 
-TOOL_NAMES = ("list_files", "read_file", "edit_file", "run_shell")
+TOOL_NAMES = ("list_files", "read_file", "search_files", "edit_file", "run_shell")
 
 # Tools that mutate the workspace and therefore always need approval (in `ask`).
 MUTATING_TOOLS = frozenset({"edit_file", "run_shell"})
@@ -523,7 +662,8 @@ MUTATING_TOOLS = frozenset({"edit_file", "run_shell"})
 
 def dispatch_tool(cwd: str, name: str, arguments: dict, *,
                   config: Config | None = None,
-                  cancel_event: threading.Event | None = None) -> ToolResult:
+                  cancel_event: threading.Event | None = None,
+                  on_output: Callable[[str], None] | None = None) -> ToolResult:
     """Validate and run one tool call. Never raises."""
     if name not in TOOL_NAMES:
         return ToolResult(
@@ -546,7 +686,18 @@ def dispatch_tool(cwd: str, name: str, arguments: dict, *,
                 cwd,
                 str(arguments.get("path") or ""),
                 int(arguments.get("start_line") or 1),
-                int(arguments.get("end_line") or 200),
+                int(arguments.get("end_line") or 400),
+                config=config,
+            )
+        if name == "search_files":
+            return search_files(
+                cwd,
+                str(arguments.get("pattern") or ""),
+                str(arguments.get("path") or "."),
+                glob=arguments.get("glob"),
+                regex=bool(arguments.get("regex") or False),
+                case_sensitive=bool(arguments.get("case_sensitive") or False),
+                max_results=int(arguments.get("max_results", 50)),
                 config=config,
             )
         if name == "edit_file":
@@ -556,6 +707,8 @@ def dispatch_tool(cwd: str, name: str, arguments: dict, *,
                 str(arguments.get("old_text") or ""),
                 str(arguments.get("new_text") or ""),
                 bool(arguments.get("create_if_missing") or False),
+                edits=arguments.get("edits"),
+                overwrite=bool(arguments.get("overwrite") or False),
                 config=config,
             )
         return run_shell(
@@ -564,6 +717,7 @@ def dispatch_tool(cwd: str, name: str, arguments: dict, *,
             arguments.get("timeout_sec"),
             config=config,
             cancel_event=cancel_event,
+            on_output=on_output,
         )
     except (TypeError, ValueError) as exc:
         return ToolResult(

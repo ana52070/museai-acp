@@ -284,10 +284,10 @@ def should_auto_approve(tool: str, *, mode: ApprovalMode, command: str | None = 
         return True
     if mode is ApprovalMode.READ_ONLY:
         # Read-only mode permits inspection tools only, never writes or shells.
-        return tool in {"list_files", "read_file"}
+        return tool in {"list_files", "read_file", "search_files"}
     # ASK mode: inspection is safe; writes and shells need explicit approval,
     # except whitelisted read-only shell commands.
-    if tool in {"list_files", "read_file"}:
+    if tool in {"list_files", "read_file", "search_files"}:
         return True
     if tool == "run_shell" and command:
         return classify_command(command, cwd=cwd, allow_outside=allow_outside).allowed

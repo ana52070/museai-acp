@@ -19,10 +19,13 @@ from pathlib import Path
 DEFAULT_WARM_POOL_SIZE = 1
 MAX_WARM_POOL_SIZE = 2
 DEFAULT_MIN_INTERVAL_MS = 800
-DEFAULT_MAX_TOOL_STEPS = 12
-DEFAULT_READ_LIMIT_BYTES = 64 * 1024
+DEFAULT_MAX_TOOL_ROUNDS = 30
+DEFAULT_MAX_CALLS_PER_ROUND = 12
+DEFAULT_AUTO_NUDGE_LIMIT = 2
+DEFAULT_MAX_TOOL_STEPS = 80
+DEFAULT_READ_LIMIT_BYTES = 128 * 1024
 DEFAULT_SHELL_OUTPUT_LIMIT = 8000
-DEFAULT_SHELL_TIMEOUT_SEC = 60
+DEFAULT_SHELL_TIMEOUT_SEC = 120
 DEFAULT_LIST_MAX_DEPTH = 3
 
 TRUE_VALUES = {"1", "true", "yes", "y", "on"}
@@ -85,6 +88,9 @@ class Config:
 
     # --- throttling / limits ---
     min_interval_ms: int = DEFAULT_MIN_INTERVAL_MS
+    max_tool_rounds: int = DEFAULT_MAX_TOOL_ROUNDS
+    max_calls_per_round: int = DEFAULT_MAX_CALLS_PER_ROUND
+    auto_nudge_limit: int = DEFAULT_AUTO_NUDGE_LIMIT
     max_tool_steps: int = DEFAULT_MAX_TOOL_STEPS
     read_limit_bytes: int = DEFAULT_READ_LIMIT_BYTES
     shell_output_limit: int = DEFAULT_SHELL_OUTPUT_LIMIT
@@ -146,8 +152,17 @@ def load_config() -> Config:
         warm_pool_idle_ttl_sec=_env_float("MUSEAI_WARM_POOL_IDLE_TTL_SEC", 600.0),
         warm_pool_ready_timeout_sec=_env_float("MUSEAI_WARM_POOL_READY_TIMEOUT_SEC", 90.0),
         min_interval_ms=_env_int("MUSEAI_MIN_INTERVAL_MS", DEFAULT_MIN_INTERVAL_MS, minimum=0),
+        max_tool_rounds=_env_int(
+            "MUSEAI_MAX_TOOL_ROUNDS", DEFAULT_MAX_TOOL_ROUNDS, minimum=1, maximum=120
+        ),
+        max_calls_per_round=_env_int(
+            "MUSEAI_MAX_CALLS_PER_ROUND", DEFAULT_MAX_CALLS_PER_ROUND, minimum=1, maximum=32
+        ),
+        auto_nudge_limit=_env_int(
+            "MUSEAI_AUTO_NUDGE_LIMIT", DEFAULT_AUTO_NUDGE_LIMIT, minimum=0, maximum=4
+        ),
         max_tool_steps=_env_int(
-            "MUSEAI_MAX_TOOL_STEPS", DEFAULT_MAX_TOOL_STEPS, minimum=1, maximum=64
+            "MUSEAI_MAX_TOOL_STEPS", DEFAULT_MAX_TOOL_STEPS, minimum=1, maximum=240
         ),
         read_limit_bytes=_env_int(
             "MUSEAI_READ_LIMIT_BYTES", DEFAULT_READ_LIMIT_BYTES, minimum=1024

@@ -24,7 +24,7 @@ Two modes, switched at any time from the client:
 
 | Mode | What runs | Local tools | muse.ai cloud abilities |
 | :--- | :--- | :--- | :--- |
-| **`local_coding`** (default) | You talk to the muse.ai agent, but all file and shell work happens **on your machine** through four sandboxed tools | ✅ `list_files`, `read_file`, `edit_file`, `run_shell` | ❌ explicitly forbidden by prompt |
+| **`local_coding`** (default) | You talk to the muse.ai agent, but all file and shell work happens **on your machine** through five sandboxed tools | ✅ `list_files`, `read_file`, `search_files`, `edit_file`, `run_shell` | ❌ explicitly forbidden by prompt |
 | **`cloud_muse`** | Pure pass-through: the native container-free cloud agent does the work | ❌ | ✅ browsing, Muse Mail, Goals/Tasks, image generation — all four verified live, see below |
 
 Three approval policies:
@@ -34,6 +34,22 @@ Three approval policies:
 | **`ask`** (default) | auto | auto | **prompt** | **prompt** |
 | `read_only` | auto | auto | refused | refused |
 | `auto` | auto | auto | auto | auto |
+
+### Local tools and long-task behavior
+
+| Tool | Capability |
+| :--- | :--- |
+| `list_files` | Lists the workspace directory tree (default depth 3). |
+| `read_file` | Reads numbered text lines; defaults to lines 1–400 with a 128 KiB byte cap. |
+| `search_files` | Searches text or regex inside the workspace, with `path`, `glob`, and case-sensitivity options; returns up to 50 matches by default. |
+| `edit_file` | Applies exact text replacements and supports an `edits` array for atomic multi-hunk edits in one file; whole-file replacement requires an explicit `overwrite=true`. |
+| `run_shell` | Runs commands inside the workspace (default timeout 120 s) and streams output snapshots to the tool card while running. |
+
+Within a single user request, the adapter defaults to at most 30 tool batches and 80 cumulative tool calls, executing at most the first 12 calls per batch. Any calls beyond the per-batch cap are not executed; the model is notified to continue with them in a subsequent batch. When approaching either the batch or cumulative call budget, the adapter prompts the model to summarize completed and remaining items.
+
+In `local_coding` mode, when the model sends a short reply that clearly announces intent to act without emitting a tool call, the adapter automatically sends a continue nudge. Up to 2 consecutive nudges are allowed by default and the consecutive counter resets after a real tool execution, with a hard cap of 4 total auto-nudges per user request. Once exhausted, the adapter shows the manual `continue` retry hint.
+
+Like file reads, `search_files` is auto-approved inside the path sandbox under both `ask` and `read_only` policies. For multi-hunk edits, the approval dialog previews each requested hunk in order, and the completed result reports the full before-and-after file contents.
 
 ### What `cloud_muse` can actually do
 
@@ -69,7 +85,7 @@ flowchart LR
     PIPE["parser.py<br/>streaming &lt;muse_tool&gt; parser"]
     POOL["thread_pool.py<br/>warm thread pool (0-2)"]
     SAFE["security.py<br/>realpath sandbox<br/>command whitelist"]
-    TOOLS["tools.py<br/>4 atomic tools<br/>unified diff"]
+    TOOLS["tools.py<br/>5 atomic tools<br/>unified diff"]
     TX["transport.py<br/>min interval · error classes"]
   end
 
@@ -106,7 +122,14 @@ In `local_coding` mode the muse.ai agent is told, in the system prompt, to expre
 <muse_tool name="edit_file">{"path": "hello.py", "old_text": "", "new_text": "print('hi')\n", "create_if_missing": true}</muse_tool>
 ```
 
-`parser.py` is a streaming state machine, not a regex: it holds back any suffix that could still become `<muse_tool`, so half-written tags never flash into the chat body, then emits each call as a real `tool_call` update with a unified diff for approval.
+`parser.py` is a streaming state machine, not a regex: it holds back any suffix that could still become `<muse_tool`, so half-written tags never flash into the chat body, then emits each call as a real `tool_call` update with edit diff previews for approval.
+
+Additional `<muse_tool>` examples for workspace search and atomic multi-hunk edits:
+
+```xml
+<muse_tool name="search_files">{"pattern":"def main","path":".","glob":"*.py"}</muse_tool>
+<muse_tool name="edit_file">{"path":"app.py","edits":[{"old_text":"LIMIT = 1","new_text":"LIMIT = 2"},{"old_text":"DEBUG = True","new_text":"DEBUG = False"}]}</muse_tool>
+```
 
 ---
 
@@ -368,10 +391,13 @@ Every setting is an environment variable, so it can be passed through a client's
 | `MUSEAI_WARM_POOL_IDLE_TTL_SEC` | `600` | Idle time before a warm thread is retired. |
 | `MUSEAI_WARM_POOL_READY_TIMEOUT_SEC` | `90` | How long a warm-up may take before it is abandoned. |
 | `MUSEAI_MIN_INTERVAL_MS` | `800` | Minimum gap between upstream requests (anti-throttle). |
-| `MUSEAI_MAX_TOOL_STEPS` | `12` | Tool calls allowed per turn, then the loop stops. |
-| `MUSEAI_READ_LIMIT_BYTES` | `65536` | Max bytes `read_file` returns. |
-| `MUSEAI_SHELL_OUTPUT_LIMIT` | `8000` | Max characters of combined shell output. |
-| `MUSEAI_SHELL_TIMEOUT_SEC` | `60` | Ceiling for `run_shell` timeouts. |
+| `MUSEAI_MAX_TOOL_ROUNDS` | `30` | Tool-batch budget per user request (clamped to 1–120). |
+| `MUSEAI_MAX_CALLS_PER_ROUND` | `12` | Max tool calls executed per tool batch (clamped to 1–32); overflow calls are deferred to subsequent batches. |
+| `MUSEAI_AUTO_NUDGE_LIMIT` | `2` | Consecutive auto-nudge limit (clamped to 0–4; `0` disables). Resets after a real tool execution; hard cap of 4 total auto-nudges per user request. |
+| `MUSEAI_MAX_TOOL_STEPS` | `80` | Cumulative tool calls processed per user request (clamped to 1–240), including denied, failed, and parse-error calls. |
+| `MUSEAI_READ_LIMIT_BYTES` | `131072` | Byte limit for `read_file` (default 128 KiB, minimum 1024). |
+| `MUSEAI_SHELL_OUTPUT_LIMIT` | `8000` | Max characters of final merged `run_shell` output. |
+| `MUSEAI_SHELL_TIMEOUT_SEC` | `120` | Default timeout and per-call ceiling for `run_shell` (clamped to 1–600 seconds). |
 | `MUSEAI_LIST_MAX_DEPTH` | `3` | Ceiling for `list_files` depth. |
 | `MUSEAI_REPLY_TIMEOUT_SEC` | `240` | Longest wait for a completed muse.ai reply. |
 | `MUSEAI_FIRST_TOKEN_TIMEOUT_SEC` | `120` | Longest wait for *any* reply before giving up. |
@@ -406,9 +432,9 @@ only thing that actually reaches the WebSocket.
 | Command | Effect |
 | :--- | :--- |
 | `/mode local_coding` \| `/mode cloud_muse` | Switch mode mid-session. |
-| `/status` | Mode, approval policy, warm-pool counters, login state, cwd. |
+| `/status` | Shows version, mode, approval policy, tool-batch and tool-call limits, shell timeout, warm-pool state, login state, and cwd. |
 | `/clear-pool` | Delete warm threads and rebuild the pool. |
-| `/help` | List commands. |
+| `/help` | Lists slash commands and the five local tools. |
 
 ---
 
@@ -416,9 +442,9 @@ only thing that actually reaches the WebSocket.
 
 * **Path sandbox.** Every path is `os.path.realpath`-resolved and must stay inside the session `cwd`. Both `../` traversal and symlinks pointing outside are rejected — the check happens *after* link resolution, so a link cannot be used to escape.
 * **Read-only command whitelist.** `cat`, `ls`, `dir`, `grep`, `find`, `git status`, `python --version` and friends are auto-approved in `ask` mode only after workspace path validation. Path arguments reject `../`, absolute paths, `~`, and symlinks resolving outside the workspace. `env` and `printenv` require manual approval in `ask` mode and are no longer auto-approved. Any command containing `|`, `;`, `&&`, `>`, `$()` or backticks is *never* auto-approved, so a whitelisted first word cannot be smuggled into a compound command.
-* **Approval before writes.** `edit_file` computes the unified diff and sends it as `session/request_permission` content *before* touching disk. Nothing is written until the user allows it.
+* **Approval before writes.** When approval is required, `edit_file` first previews the requested replacement hunks (shown hunk by hunk in order for multi-hunk edits). Once allowed, the tool validates all edits and writes atomically, then reports the full before-and-after file contents in the completed result.
 * **No credential exposure.** No cookie or token is ever read into a prompt, logged, or sent to a client. `--selftest` reports credential *presence*, never contents.
-* **Bounded blast radius.** Tool calls per turn are capped, shell output is truncated head-and-tail, child processes are killed as a tree on timeout or cancellation.
+* **Bounded blast radius.** Tool batches and cumulative tool calls per user request are capped, shell output is truncated head-and-tail, and child processes are killed as a tree on timeout or cancellation.
 
 ---
 
@@ -466,7 +492,7 @@ src/museai_acp/
   transport.py     thin adapter over muse-cli's Noise gateway
   thread_pool.py   warm thread pool + guaranteed cleanup
   parser.py        streaming <muse_tool> parser
-  tools.py         the four tools + unified diff
+  tools.py         the five tools + unified diff
   security.py      path sandbox, command whitelist, policy decisions
   prompts.py       local_coding / cloud_muse system prompts
   mock_gateway.py  offline upstream for tests and UI work

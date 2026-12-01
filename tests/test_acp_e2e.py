@@ -8,7 +8,9 @@ frames on stdout, camelCase ACP fields, and no stray logging on stdout.
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -596,7 +598,7 @@ async def test_unsafe_reads_require_permission(agent_setup, command):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool", ["read_file", "list_files", "edit_file"])
+@pytest.mark.parametrize("tool", ["read_file", "list_files", "search_files", "edit_file"])
 async def test_trusted_tools_cannot_escape_workspace(agent_setup, tool):
     from museai_acp.parser import ToolCall
 
@@ -680,7 +682,7 @@ async def test_tool_dispatch_receives_live_cancellation(agent_setup, monkeypatch
     started = asyncio.Event()
     loop = asyncio.get_running_loop()
 
-    def dispatch(cwd, name, arguments, *, config, cancel_event):
+    def dispatch(cwd, name, arguments, *, config, cancel_event, on_output=None):
         loop.call_soon_threadsafe(started.set)
         assert cancel_event.wait(2), "cancellation never reached the worker"
         return ToolResult(ok=False, output="cancelled")
@@ -716,3 +718,1113 @@ async def test_short_colon_reply_explains_missing_tool_call(agent_setup):
     await agent._run_local_turn(session, "inspect", session.cancel)
     text = "".join(u.content.text for u in client.updates)
     assert "send 'continue' to retry" in text
+
+
+# --------------------------------------------------------------------------- #
+# Wave 2: session counters + auto-nudge + budgets + tools + streaming
+# --------------------------------------------------------------------------- #
+
+
+def _tool_tag(name: str, **arguments) -> str:
+    return f'<muse_tool name="{name}">{json.dumps(arguments, ensure_ascii=False)}</muse_tool>'
+
+
+def _install_scripted_upstream(upstream, replies: list[str], *, on_send=None):
+    from museai_acp.transport import ReplyChunk, SendResult
+
+    remaining = list(replies)
+
+    async def send(tid, text, *, on_chunk, cancel):
+        assert remaining, f"scripted upstream exhausted after {len(upstream.sent)} calls"
+        reply = remaining.pop(0)
+        upstream.sent.append(text)
+        if on_send is not None:
+            on_send(len(upstream.sent), text, reply)
+        if reply:
+            on_chunk(ReplyChunk(reply))
+        return SendResult(reply, tid)
+
+    upstream.send = send
+
+
+def _agent_text(client) -> str:
+    import acp
+
+    return "".join(
+        u.content.text
+        for u in client.updates
+        if isinstance(u, acp.schema.AgentMessageChunk)
+    )
+
+
+def test_session_reset_turn_clears_tool_counters(agent_setup):
+    _, session, _, _ = agent_setup
+    session.tool_steps = 5
+    session.tool_rounds = 3
+    session.tool_executions = 4
+    session.busy = True
+    old_cancel = session.cancel
+    old_cancel.set()
+
+    session.reset_turn()
+
+    assert session.tool_steps == 0
+    assert session.tool_rounds == 0
+    assert session.tool_executions == 0
+    assert not session.busy
+    assert session.cancel is not old_cancel
+    assert not session.cancel.is_set()
+
+
+@pytest.mark.parametrize(
+    "reply, expected",
+    [
+        ("先查看一下项目结构", True),
+        ("先梳理一下依赖", True),
+        ("先检查测试", True),
+        ("先复现这个问题", True),
+        ("接下来修改配置", True),
+        ("let me read the file", True),
+        ("i will check the config", True),
+        ("LET ME inspect", True),
+        ("I Will check", True),
+        ("准备开始:", True),
+        ("准备开始：", True),
+        ("正在处理...", True),
+        ("正在处理…", True),
+        ("先查看" + "x" * 257, True),
+        ("先查看\n第二行\n第三行", True),
+        ("", False),
+        ("   \n\t  ", False),
+        ("先查看" + "x" * 258, False),
+        ("先查看\n第二行\n第三行\n第四行", False),
+        ("要先查看吗?", False),
+        ("要先查看吗？", False),
+        ("已完成：", False),
+        ("全部通过…", False),
+        ("Done:", False),
+        ("COMPLETED...", False),
+        ("All tests passed:", False),
+        ("这是一个 Python 项目。", False),
+    ],
+)
+def test_auto_nudge_reply_classifier(reply, expected):
+    from museai_acp.acp_server import _should_auto_nudge
+
+    assert _should_auto_nudge(reply) is expected
+
+
+@pytest.mark.asyncio
+async def test_auto_nudge_recovers_into_real_tool_execution(agent_setup, tmp_path):
+    from museai_acp.prompts import auto_nudge_message
+
+    (tmp_path / "note.txt").write_text("alpha-payload\n", encoding="utf-8")
+    agent, session, upstream, client = agent_setup
+    _install_scripted_upstream(
+        upstream,
+        [
+            "先查看 note.txt：",
+            _tool_tag("read_file", path="note.txt"),
+            "已完成，内容已确认。",
+        ],
+    )
+
+    response = await agent.prompt(
+        session.session_id, [{"type": "text", "text": "inspect note.txt"}]
+    )
+
+    assert response.stop_reason == "end_turn"
+    assert len(upstream.sent) == 3
+    assert auto_nudge_message(1) in upstream.sent[1]
+    assert "alpha-payload" in upstream.sent[2]
+    assert session.tool_steps == 1
+    assert session.tool_rounds == 1
+    assert session.tool_executions == 1
+    assert "已完成" in _agent_text(client)
+
+
+@pytest.mark.asyncio
+async def test_auto_nudge_exhaustion_preserves_continue_hint(agent_setup):
+    from museai_acp.prompts import auto_nudge_message
+
+    agent, session, upstream, client = agent_setup
+    _install_scripted_upstream(
+        upstream,
+        ["先查看:", "I will check:", "Let me inspect:"],
+    )
+
+    await agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
+
+    assert len(upstream.sent) == 3
+    assert auto_nudge_message(1) in upstream.sent[1]
+    assert auto_nudge_message(2) in upstream.sent[2]
+    assert "send 'continue' to retry" in _agent_text(client)
+
+
+@pytest.mark.asyncio
+async def test_auto_nudge_disabled(agent_setup):
+    agent, session, upstream, client = agent_setup
+    agent._config.auto_nudge_limit = 0
+    _install_scripted_upstream(upstream, ["先查看:"])
+
+    await agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
+
+    assert len(upstream.sent) == 1
+    assert "send 'continue' to retry" in _agent_text(client)
+
+
+@pytest.mark.asyncio
+async def test_auto_nudge_skips_mock(agent_setup):
+    agent, session, upstream, client = agent_setup
+    upstream.name = "mock"
+    _install_scripted_upstream(upstream, ["先查看:"])
+
+    await agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
+
+    assert len(upstream.sent) == 1
+    assert "send 'continue' to retry" not in _agent_text(client)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply, expect_empty",
+    [
+        ("", True),
+        ("这是一个 Python 项目。", False),
+        ("你想先看哪个文件？", False),
+        ("已完成：全部检查通过。", False),
+        ("先查看 " + "x" * 260, False),
+        ("先查看\n第二行\n第三行\n第四行", False),
+    ],
+)
+async def test_auto_nudge_ignores_non_intentional_replies(agent_setup, reply, expect_empty):
+    agent, session, upstream, client = agent_setup
+    _install_scripted_upstream(upstream, [reply])
+
+    await agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
+
+    assert len(upstream.sent) == 1
+    text = _agent_text(client)
+    if expect_empty:
+        assert "(muse.ai returned an empty reply)" in text
+    assert "send 'continue' to retry" not in text
+
+
+@pytest.mark.asyncio
+async def test_auto_nudge_resets_after_executed_tool(agent_setup, tmp_path):
+    from museai_acp.prompts import auto_nudge_message
+
+    (tmp_path / "a.txt").write_text("ok\n", encoding="utf-8")
+    agent, session, upstream, _ = agent_setup
+    agent._config.auto_nudge_limit = 1
+    _install_scripted_upstream(
+        upstream,
+        [
+            "先查看:",
+            _tool_tag("read_file", path="a.txt"),
+            "接下来继续:",
+            "All done.",
+        ],
+    )
+
+    await agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
+
+    assert len(upstream.sent) == 4
+    assert auto_nudge_message(1) in upstream.sent[1]
+    assert auto_nudge_message(1) in upstream.sent[3]
+    assert not any(auto_nudge_message(2) in s for s in upstream.sent)
+
+
+@pytest.mark.asyncio
+async def test_auto_nudge_does_not_reset_after_denied_call(agent_setup, tmp_path):
+    from museai_acp.prompts import auto_nudge_message
+    from museai_acp.security import ApprovalMode
+
+    target = tmp_path / "a.txt"
+    target.write_text("before\n", encoding="utf-8")
+    agent, session, upstream, client = agent_setup
+    agent._config.auto_nudge_limit = 1
+    session.approval = ApprovalMode.READ_ONLY
+    _install_scripted_upstream(
+        upstream,
+        [
+            "先查看:",
+            _tool_tag("edit_file", path="a.txt", old_text="before", new_text="after"),
+            "接下来继续:",
+        ],
+    )
+
+    await agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
+
+    assert len(upstream.sent) == 3
+    assert auto_nudge_message(1) in upstream.sent[1]
+    assert session.tool_executions == 0
+    assert "send 'continue' to retry" in _agent_text(client)
+    assert target.read_text(encoding="utf-8") == "before\n"
+
+
+@pytest.mark.asyncio
+async def test_auto_nudge_total_cap_survives_tool_resets(agent_setup, tmp_path):
+    (tmp_path / "a.txt").write_text("ok\n", encoding="utf-8")
+    agent, session, upstream, client = agent_setup
+    agent._config.auto_nudge_limit = 4
+    _install_scripted_upstream(
+        upstream,
+        ["先查看:", _tool_tag("read_file", path="a.txt")] * 4 + ["接下来继续:"],
+    )
+
+    await agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
+
+    nudge_sends = [s for s in upstream.sent if "[HARNESS NOTICE] Auto-nudge attempt" in s]
+    assert len(nudge_sends) == 4
+    assert session.tool_executions == 4
+    assert session.tool_rounds == 4
+    assert session.tool_steps == 4
+    assert "send 'continue' to retry" in _agent_text(client)
+
+
+@pytest.mark.asyncio
+async def test_auto_nudge_does_not_retry_without_tool_budget(agent_setup, tmp_path):
+    (tmp_path / "a.txt").write_text("ok\n", encoding="utf-8")
+    agent, session, upstream, client = agent_setup
+    agent._config.max_tool_rounds = 1
+    _install_scripted_upstream(
+        upstream,
+        [_tool_tag("read_file", path="a.txt"), "接下来继续:"],
+    )
+
+    await agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
+
+    assert len(upstream.sent) == 2
+    assert "send 'continue' to retry" in _agent_text(client)
+
+
+@pytest.mark.asyncio
+async def test_auto_nudge_respects_cancellation(agent_setup):
+    from museai_acp.transport import Cancelled
+
+    agent, session, upstream, _ = agent_setup
+    _install_scripted_upstream(
+        upstream,
+        ["先查看:"],
+        on_send=lambda *_args: session.cancel.set(),
+    )
+
+    with pytest.raises(Cancelled):
+        await agent._run_local_turn(session, "go", session.cancel)
+
+    assert len(upstream.sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_tool_round_budget_stops_before_extra_execution(agent_setup, tmp_path):
+    (tmp_path / "a.txt").write_text("ok\n", encoding="utf-8")
+    agent, session, upstream, client = agent_setup
+    agent._config.max_tool_rounds = 2
+    _install_scripted_upstream(
+        upstream,
+        [_tool_tag("read_file", path="a.txt")] * 3,
+    )
+
+    await agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
+
+    assert session.tool_rounds == 2
+    assert session.tool_steps == 2
+    assert "tool-round budget of 2" in _agent_text(client)
+
+
+@pytest.mark.asyncio
+async def test_tool_round_budget_allows_final_summary(agent_setup, tmp_path):
+    (tmp_path / "a.txt").write_text("ok\n", encoding="utf-8")
+    agent, session, upstream, client = agent_setup
+    agent._config.max_tool_rounds = 1
+    _install_scripted_upstream(
+        upstream,
+        [_tool_tag("read_file", path="a.txt"), "All checks complete."],
+    )
+
+    await agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
+
+    text = _agent_text(client)
+    assert "All checks complete." in text
+    assert "tool-round budget" not in text
+
+
+@pytest.mark.asyncio
+async def test_tool_step_budget_preserves_whole_batch_stop(agent_setup, tmp_path):
+    (tmp_path / "a.txt").write_text("a\n", encoding="utf-8")
+    (tmp_path / "b.txt").write_text("b\n", encoding="utf-8")
+    agent, session, upstream, client = agent_setup
+    agent._config.max_tool_steps = 2
+    agent._config.max_calls_per_round = 12
+    _install_scripted_upstream(
+        upstream,
+        [
+            _tool_tag("read_file", path="a.txt"),
+            _tool_tag("read_file", path="a.txt") + _tool_tag("read_file", path="b.txt"),
+        ],
+    )
+
+    await agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
+
+    assert session.tool_steps == 1
+    assert session.tool_rounds == 1
+    assert "tool-call budget of 2" in _agent_text(client)
+
+
+@pytest.mark.asyncio
+async def test_per_round_call_cap_truncates_and_informs_model(agent_setup, tmp_path):
+    (tmp_path / "a.txt").write_text("alpha-1\n", encoding="utf-8")
+    (tmp_path / "b.txt").write_text("beta-2\n", encoding="utf-8")
+    (tmp_path / "c.txt").write_text("gamma-3\n", encoding="utf-8")
+    agent, session, upstream, _ = agent_setup
+    agent._config.max_calls_per_round = 2
+    _install_scripted_upstream(
+        upstream,
+        [
+            "".join([
+                _tool_tag("read_file", path="a.txt"),
+                _tool_tag("read_file", path="b.txt"),
+                _tool_tag("read_file", path="c.txt"),
+            ]),
+            "Done.",
+        ],
+    )
+
+    await agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
+
+    assert session.tool_steps == 2
+    assert session.tool_rounds == 1
+    next_msg = upstream.sent[1]
+    assert "alpha-1" in next_msg and "beta-2" in next_msg and "gamma-3" not in next_msg
+    assert "[ERROR]" in next_msg
+    assert "1 remaining calls were truncated" in next_msg
+    assert "Continue" in next_msg
+
+
+@pytest.mark.asyncio
+async def test_call_cap_applies_before_total_step_check(agent_setup, tmp_path):
+    (tmp_path / "a.txt").write_text("a\n", encoding="utf-8")
+    (tmp_path / "b.txt").write_text("b\n", encoding="utf-8")
+    (tmp_path / "c.txt").write_text("c\n", encoding="utf-8")
+    agent, session, upstream, client = agent_setup
+    agent._config.max_calls_per_round = 2
+    agent._config.max_tool_steps = 2
+    _install_scripted_upstream(
+        upstream,
+        [
+            "".join([
+                _tool_tag("read_file", path="a.txt"),
+                _tool_tag("read_file", path="b.txt"),
+                _tool_tag("read_file", path="c.txt"),
+            ]),
+            "Done.",
+        ],
+    )
+
+    await agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
+
+    assert session.tool_steps == 2
+    assert session.tool_rounds == 1
+    assert "tool-call budget" not in _agent_text(client)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "max_rounds, max_steps, expect_wrapup",
+    [
+        (3, 11, True),
+        (4, 7, True),
+        (4, 8, False),
+    ],
+)
+async def test_budget_wrapup_thresholds(agent_setup, tmp_path, max_rounds, max_steps, expect_wrapup):
+    from museai_acp.prompts import budget_wrapup_message
+
+    (tmp_path / "a.txt").write_text("a\n", encoding="utf-8")
+    agent, session, upstream, _ = agent_setup
+    agent._config.max_tool_rounds = max_rounds
+    agent._config.max_tool_steps = max_steps
+    _install_scripted_upstream(
+        upstream,
+        [_tool_tag("read_file", path="a.txt"), "Done."],
+    )
+
+    await agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
+
+    expected = budget_wrapup_message(max_rounds - 1, max_steps - 1)
+    if expect_wrapup:
+        assert expected in upstream.sent[1]
+    else:
+        assert expected not in upstream.sent[1]
+        assert "[HARNESS NOTICE]" not in upstream.sent[1]
+
+
+@pytest.mark.asyncio
+async def test_tool_budgets_reset_between_prompts(agent_setup, tmp_path):
+    (tmp_path / "a.txt").write_text("a\n", encoding="utf-8")
+    agent, session, upstream, client = agent_setup
+    agent._config.max_tool_rounds = 1
+    agent._config.max_tool_steps = 1
+    _install_scripted_upstream(
+        upstream,
+        [
+            _tool_tag("read_file", path="a.txt"),
+            "Turn 1 done.",
+            _tool_tag("read_file", path="a.txt"),
+            "Turn 2 done.",
+        ],
+    )
+
+    r1 = await agent.prompt(session.session_id, [{"type": "text", "text": "p1"}])
+    assert r1.stop_reason == "end_turn"
+    assert session.tool_rounds == 1 and session.tool_steps == 1
+
+    r2 = await agent.prompt(session.session_id, [{"type": "text", "text": "p2"}])
+    assert r2.stop_reason == "end_turn"
+    assert session.tool_rounds == 1 and session.tool_steps == 1
+
+    text = _agent_text(client)
+    assert "Turn 1 done." in text and "Turn 2 done." in text
+    assert "budget" not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approval_name", ["ask", "read_only"])
+async def test_search_files_runs_without_permission(agent_setup, tmp_path, approval_name):
+    import acp
+
+    from museai_acp.security import ApprovalMode
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "target.py").write_text("def needle_fn():\n    return 42\n", encoding="utf-8")
+    agent, session, upstream, client = agent_setup
+    session.approval = ApprovalMode.parse(approval_name)
+    _install_scripted_upstream(
+        upstream,
+        [
+            _tool_tag("search_files", pattern="needle_fn"),
+            "Found it.",
+        ],
+    )
+
+    await agent.prompt(session.session_id, [{"type": "text", "text": "find needle_fn"}])
+
+    assert client.permission_requests == []
+    assert "target.py" in upstream.sent[1]
+    assert "needle_fn" in upstream.sent[1]
+    starts = [u for u in client.updates if isinstance(u, acp.schema.ToolCallStart)]
+    assert len(starts) == 1
+    assert starts[0].kind == "search"
+    assert starts[0].name == "search_files"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approval_name", ["ask", "read_only"])
+@pytest.mark.parametrize("trust_search", [False, True])
+async def test_search_files_cannot_escape_workspace(
+    agent_setup, tmp_path, monkeypatch, approval_name, trust_search
+):
+    from museai_acp import acp_server
+    from museai_acp.parser import ToolCall
+    from museai_acp.security import ApprovalMode
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret-token\n", encoding="utf-8")
+
+    agent, session, _, client = agent_setup
+    session.cwd = str(workspace)
+    session.approval = ApprovalMode.parse(approval_name)
+    if trust_search:
+        session.trusted.add("search_files")
+
+    dispatched = False
+
+    def fail_dispatch(*args, **kwargs):
+        nonlocal dispatched
+        dispatched = True
+        raise AssertionError("dispatch_tool must not be called")
+
+    monkeypatch.setattr(acp_server, "dispatch_tool", fail_dispatch)
+    call = ToolCall("search_files", {"pattern": "secret-token", "path": "../outside.txt"}, "")
+
+    allowed, _ = await agent._gate(session, call, "call-1", "search")
+    assert not allowed
+    assert not client.permission_requests
+
+    result = await agent._execute_one(session, call)
+    assert result.startswith("[ERROR]")
+    assert not client.permission_requests
+    assert not dispatched
+
+
+@pytest.mark.asyncio
+async def test_unknown_tool_hint_lists_five_tools(agent_setup):
+    from museai_acp.parser import ToolCall
+    from museai_acp.tools import TOOL_NAMES
+
+    agent, session, _, _ = agent_setup
+    allowed, reason = await agent._gate(
+        session, ToolCall("unknown_tool", {}, ""), "call-1", "other"
+    )
+    assert not allowed
+    for name in TOOL_NAMES:
+        assert name in reason
+
+
+@pytest.mark.asyncio
+async def test_multi_hunk_edit_permission_preview_and_final_diff(agent_setup, tmp_path):
+    import acp
+
+    target = tmp_path / "multi.txt"
+    target.write_text("alpha\nmiddle\nomega\n", encoding="utf-8")
+    agent, session, upstream, client = agent_setup
+    _install_scripted_upstream(
+        upstream,
+        [
+            _tool_tag(
+                "edit_file",
+                path="multi.txt",
+                edits=[
+                    {"old_text": "alpha", "new_text": "ALPHA"},
+                    {"old_text": "omega", "new_text": "OMEGA"},
+                ],
+            ),
+            "Edited.",
+        ],
+    )
+
+    await agent.prompt(session.session_id, [{"type": "text", "text": "edit multi.txt"}])
+
+    assert len(client.permission_requests) == 1
+    preview = client.permission_requests[0]["tool_call"].content
+    assert len(preview) == 2
+    assert [item.old_text for item in preview] == ["alpha", "omega"]
+    assert [item.new_text for item in preview] == ["ALPHA", "OMEGA"]
+    assert all(item.type == "diff" and item.path == "multi.txt" for item in preview)
+    assert target.read_text(encoding="utf-8") == "ALPHA\nmiddle\nOMEGA\n"
+
+    completed = next(
+        u for u in client.updates
+        if isinstance(u, acp.schema.ToolCallProgress) and u.status == "completed"
+    )
+    assert len(completed.content) == 1
+    diff_block = completed.content[0]
+    assert diff_block.type == "diff"
+    assert diff_block.old_text == "alpha\nmiddle\nomega\n"
+    assert diff_block.new_text == "ALPHA\nmiddle\nOMEGA\n"
+
+
+@pytest.mark.asyncio
+async def test_multi_hunk_edit_failure_is_atomic_through_acp(agent_setup, tmp_path):
+    import acp
+
+    target = tmp_path / "atomic.txt"
+    original = b"alpha\nmiddle\nomega\n"
+    target.write_bytes(original)
+    agent, session, upstream, client = agent_setup
+    _install_scripted_upstream(
+        upstream,
+        [
+            _tool_tag(
+                "edit_file",
+                path="atomic.txt",
+                edits=[
+                    {"old_text": "alpha", "new_text": "ALPHA"},
+                    {"old_text": "missing", "new_text": "X"},
+                ],
+            ),
+            "Failed.",
+        ],
+    )
+
+    await agent.prompt(session.session_id, [{"type": "text", "text": "edit atomic.txt"}])
+
+    failed = [
+        u for u in client.updates
+        if isinstance(u, acp.schema.ToolCallProgress) and u.status == "failed"
+    ]
+    assert failed
+    assert target.read_bytes() == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_edits", [[], ["bad"], [{"old_text": "a"}]])
+async def test_edit_preview_handles_invalid_edits(agent_setup, tmp_path, bad_edits):
+    import acp
+
+    from museai_acp.parser import ToolCall
+
+    target = tmp_path / "file.txt"
+    target.write_text("a\nb\n", encoding="utf-8")
+    agent, session, _, client = agent_setup
+
+    result = await agent._execute_one(
+        session, ToolCall("edit_file", {"path": "file.txt", "edits": bad_edits}, "")
+    )
+
+    assert result.startswith("[ERROR]")
+    assert target.read_text(encoding="utf-8") == "a\nb\n"
+    preview = client.permission_requests[0]["tool_call"].content
+    assert isinstance(preview[0], acp.schema.ContentToolCallContent)
+
+
+@pytest.mark.asyncio
+async def test_edit_completion_preserves_empty_after_metadata(agent_setup, tmp_path):
+    import acp
+
+    from museai_acp.parser import ToolCall
+
+    target = tmp_path / "clear.txt"
+    target.write_text("line1\nline2\n", encoding="utf-8")
+    agent, session, _, client = agent_setup
+
+    result = await agent._execute_one(
+        session,
+        ToolCall(
+            "edit_file",
+            {"path": "clear.txt", "old_text": "", "new_text": "", "overwrite": True},
+            "",
+        ),
+    )
+
+    assert result.startswith("[OK]")
+    assert target.read_text(encoding="utf-8") == ""
+    completed = next(
+        u for u in client.updates
+        if isinstance(u, acp.schema.ToolCallProgress) and u.status == "completed"
+    )
+    diff_block = completed.content[0]
+    assert diff_block.old_text == "line1\nline2\n"
+    assert diff_block.new_text == ""
+
+
+@pytest.mark.asyncio
+async def test_edit_completion_falls_back_without_metadata(agent_setup, monkeypatch):
+    import acp
+
+    from museai_acp import acp_server
+    from museai_acp.parser import ToolCall
+    from museai_acp.security import ApprovalMode
+    from museai_acp.tools import ToolResult
+
+    agent, session, _, client = agent_setup
+    session.approval = ApprovalMode.AUTO
+
+    def fake_dispatch(*args, **kwargs):
+        return ToolResult(
+            ok=True,
+            output="updated f.txt (+1 -1 lines)",
+            diff="--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-old\n+new\n",
+            meta={},
+        )
+
+    monkeypatch.setattr(acp_server, "dispatch_tool", fake_dispatch)
+
+    result = await agent._execute_one(
+        session,
+        ToolCall("edit_file", {"path": "f.txt", "old_text": "old", "new_text": "new"}, ""),
+    )
+
+    assert result.startswith("[OK]")
+    completed = next(
+        u for u in client.updates
+        if isinstance(u, acp.schema.ToolCallProgress) and u.status == "completed"
+    )
+    diff_block = completed.content[0]
+    assert diff_block.old_text == "old"
+    assert diff_block.new_text == "new"
+
+
+@pytest.mark.asyncio
+async def test_shell_streaming_progress_arrives_before_dispatch_returns(agent_setup, monkeypatch):
+    import acp
+
+    from museai_acp import acp_server
+    from museai_acp.parser import ToolCall
+    from museai_acp.security import ApprovalMode
+    from museai_acp.tools import ToolResult
+
+    agent, session, _, client = agent_setup
+    session.approval = ApprovalMode.AUTO
+    arrived = threading.Event()
+    original_update = client.session_update
+
+    async def tracking_update(**kwargs):
+        update = kwargs["update"]
+        await original_update(**kwargs)
+        if (
+            isinstance(update, acp.schema.ToolCallProgress)
+            and update.status == "in_progress"
+            and update.content
+            and update.content[0].content.text == "chunk-1"
+        ):
+            arrived.set()
+
+    client.session_update = tracking_update
+
+    def fake_dispatch(cwd, name, arguments, *, config, cancel_event, on_output=None):
+        assert on_output is not None
+        on_output("chunk-1")
+        assert arrived.wait(2), "streaming progress did not arrive before dispatch returned"
+        return ToolResult(ok=True, output="done")
+
+    monkeypatch.setattr(acp_server, "dispatch_tool", fake_dispatch)
+    result = await agent._execute_one(
+        session, ToolCall("run_shell", {"command": "echo hi"}, "")
+    )
+    assert result == "[OK] done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ok", [True, False])
+async def test_shell_progress_is_drained_before_terminal_update(agent_setup, monkeypatch, ok):
+    import acp
+
+    from museai_acp import acp_server
+    from museai_acp.parser import ToolCall
+    from museai_acp.security import ApprovalMode
+    from museai_acp.tools import ToolResult
+
+    agent, session, _, client = agent_setup
+    session.approval = ApprovalMode.AUTO
+    progress_started = asyncio.Event()
+    release_progress = asyncio.Event()
+
+    async def blocking_update(**kwargs):
+        update = kwargs["update"]
+        if (
+            isinstance(update, acp.schema.ToolCallProgress)
+            and update.status == "in_progress"
+            and update.content
+        ):
+            progress_started.set()
+            await release_progress.wait()
+        client.updates.append(update)
+
+    client.session_update = blocking_update
+
+    def fake_dispatch(cwd, name, arguments, *, config, cancel_event, on_output=None):
+        assert on_output is not None
+        on_output("first-snapshot")
+        return ToolResult(ok=ok, output="final")
+
+    monkeypatch.setattr(acp_server, "dispatch_tool", fake_dispatch)
+    task = asyncio.create_task(
+        agent._execute_one(session, ToolCall("run_shell", {"command": "echo hi"}, ""))
+    )
+
+    await asyncio.wait_for(progress_started.wait(), 2)
+    await asyncio.sleep(0.05)
+    expected_terminal = "completed" if ok else "failed"
+    assert not task.done()
+    assert not any(
+        isinstance(u, acp.schema.ToolCallProgress) and u.status == expected_terminal
+        for u in client.updates
+    )
+
+    release_progress.set()
+    await asyncio.wait_for(task, 2)
+
+    progress_idx = next(
+        i for i, u in enumerate(client.updates)
+        if isinstance(u, acp.schema.ToolCallProgress) and u.status == "in_progress" and u.content
+    )
+    terminal_idx = next(
+        i for i, u in enumerate(client.updates)
+        if isinstance(u, acp.schema.ToolCallProgress) and u.status == expected_terminal
+    )
+    assert progress_idx < terminal_idx
+    assert client.updates[progress_idx].content[0].content.text == "first-snapshot"
+
+
+@pytest.mark.asyncio
+async def test_shell_progress_cancellation_drains_before_failed(agent_setup, monkeypatch):
+    import acp
+
+    from museai_acp import acp_server
+    from museai_acp.parser import ToolCall
+    from museai_acp.security import ApprovalMode
+    from museai_acp.tools import ToolResult
+
+    agent, session, _, client = agent_setup
+    session.approval = ApprovalMode.AUTO
+    progress_started = asyncio.Event()
+    release_progress = asyncio.Event()
+
+    async def blocking_update(**kwargs):
+        update = kwargs["update"]
+        if (
+            isinstance(update, acp.schema.ToolCallProgress)
+            and update.status == "in_progress"
+            and update.content
+        ):
+            progress_started.set()
+            await release_progress.wait()
+        client.updates.append(update)
+
+    client.session_update = blocking_update
+
+    def fake_dispatch(cwd, name, arguments, *, config, cancel_event, on_output=None):
+        assert on_output is not None
+        on_output("partial-before-cancel")
+        assert cancel_event.wait(2)
+        return ToolResult(ok=False, output="command was cancelled")
+
+    monkeypatch.setattr(acp_server, "dispatch_tool", fake_dispatch)
+    task = asyncio.create_task(
+        agent._execute_one(session, ToolCall("run_shell", {"command": "sleep 10"}, ""))
+    )
+
+    await asyncio.wait_for(progress_started.wait(), 2)
+    session.cancel.set()
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    assert not any(
+        isinstance(u, acp.schema.ToolCallProgress) and u.status == "failed"
+        for u in client.updates
+    )
+
+    release_progress.set()
+    result = await asyncio.wait_for(task, 2)
+    assert "cancelled" in result
+
+    progress_idx = next(
+        i for i, u in enumerate(client.updates)
+        if isinstance(u, acp.schema.ToolCallProgress) and u.status == "in_progress" and u.content
+    )
+    failed_idx = next(
+        i for i, u in enumerate(client.updates)
+        if isinstance(u, acp.schema.ToolCallProgress) and u.status == "failed"
+    )
+    assert progress_idx < failed_idx
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "name, arguments",
+    [
+        ("read_file", {"path": "a.txt"}),
+        ("search_files", {"pattern": "x"}),
+    ],
+)
+async def test_non_shell_dispatch_receives_no_output_callback(
+    agent_setup, monkeypatch, name, arguments
+):
+    from museai_acp import acp_server
+    from museai_acp.parser import ToolCall
+    from museai_acp.tools import ToolResult
+
+    agent, session, _, _ = agent_setup
+    seen = []
+
+    def fake_dispatch(cwd, tool_name, tool_args, *, config, cancel_event, on_output=None):
+        seen.append(on_output)
+        return ToolResult(ok=True, output="ok")
+
+    monkeypatch.setattr(acp_server, "dispatch_tool", fake_dispatch)
+    result = await agent._execute_one(session, ToolCall(name, arguments, ""))
+
+    assert result == "[OK] ok"
+    assert seen == [None]
+
+
+@pytest.mark.asyncio
+async def test_real_shell_streams_progress(agent_setup, tmp_path):
+    import acp
+
+    from museai_acp.parser import ToolCall
+    from museai_acp.security import ApprovalMode
+
+    (tmp_path / "stream_demo.py").write_text(
+        "import time\n"
+        "print('tick-1', flush=True)\n"
+        "time.sleep(0.5)\n"
+        "print('tick-2', flush=True)\n",
+        encoding="utf-8",
+    )
+    agent, session, _, client = agent_setup
+    session.approval = ApprovalMode.AUTO
+
+    result = await agent._execute_one(
+        session,
+        ToolCall("run_shell", {"command": f'"{sys.executable}" stream_demo.py'}, ""),
+    )
+
+    assert result.startswith("[OK]")
+    assert "tick-1" in result and "tick-2" in result
+    progress_indices = [
+        i for i, u in enumerate(client.updates)
+        if isinstance(u, acp.schema.ToolCallProgress) and u.status == "in_progress" and u.content
+    ]
+    assert progress_indices
+    assert any("tick-1" in client.updates[i].content[0].content.text for i in progress_indices)
+    terminal_idx = next(
+        i for i, u in enumerate(client.updates)
+        if isinstance(u, acp.schema.ToolCallProgress) and u.status == "completed"
+    )
+    assert max(progress_indices) < terminal_idx
+
+
+@pytest.mark.asyncio
+async def test_loop_breaker_triggers_on_third_identical_failure(agent_setup):
+    from museai_acp.parser import ToolCall
+    from museai_acp.prompts import loop_breaker_note
+
+    agent, session, _, _ = agent_setup
+    call = ToolCall("read_file", {"path": "missing.txt"}, "")
+
+    results = await agent._execute_calls(session, [call] * 4)
+
+    assert len(results) == 4
+    assert "[HARNESS NOTICE]" not in results[0]
+    assert "[HARNESS NOTICE]" not in results[1]
+    assert loop_breaker_note("read_file", 3) in results[2]
+    assert loop_breaker_note("read_file", 4) in results[3]
+
+
+@pytest.mark.asyncio
+async def test_loop_breaker_canonicalizes_argument_key_order(agent_setup):
+    from museai_acp.parser import ToolCall
+    from museai_acp.prompts import loop_breaker_note
+
+    agent, session, _, _ = agent_setup
+    calls = [
+        ToolCall("read_file", {"path": "missing.txt", "start_line": 1}, ""),
+        ToolCall("read_file", {"start_line": 1, "path": "missing.txt"}, ""),
+        ToolCall("read_file", {"path": "missing.txt", "start_line": 1}, ""),
+    ]
+
+    results = await agent._execute_calls(session, calls)
+
+    assert "[HARNESS NOTICE]" not in results[0]
+    assert "[HARNESS NOTICE]" not in results[1]
+    assert loop_breaker_note("read_file", 3) in results[2]
+
+
+@pytest.mark.asyncio
+async def test_loop_breaker_resets_after_success(agent_setup, tmp_path):
+    from museai_acp.parser import ToolCall
+
+    (tmp_path / "ok.txt").write_text("ok\n", encoding="utf-8")
+    agent, session, _, _ = agent_setup
+    fail_call = ToolCall("read_file", {"path": "missing.txt"}, "")
+    ok_call = ToolCall("read_file", {"path": "ok.txt"}, "")
+
+    results = await agent._execute_calls(
+        session, [fail_call, fail_call, ok_call, fail_call, fail_call]
+    )
+
+    assert all("[HARNESS NOTICE]" not in res for res in results)
+
+
+@pytest.mark.asyncio
+async def test_loop_breaker_resets_after_different_call(agent_setup):
+    from museai_acp.parser import ToolCall
+
+    agent, session, _, _ = agent_setup
+    call_a = ToolCall("read_file", {"path": "missing_a.txt"}, "")
+    call_b = ToolCall("read_file", {"path": "missing_b.txt"}, "")
+
+    results = await agent._execute_calls(
+        session, [call_a, call_a, call_b, call_a, call_a]
+    )
+
+    assert all("[HARNESS NOTICE]" not in res for res in results)
+
+
+@pytest.mark.asyncio
+async def test_loop_breaker_does_not_cross_rounds(agent_setup):
+    from museai_acp.parser import ToolCall
+
+    agent, session, _, _ = agent_setup
+    call = ToolCall("read_file", {"path": "missing.txt"}, "")
+
+    r1 = await agent._execute_calls(session, [call, call])
+    r2 = await agent._execute_calls(session, [call, call])
+
+    assert all("[HARNESS NOTICE]" not in res for res in r1 + r2)
+
+
+@pytest.mark.asyncio
+async def test_loop_breaker_note_reaches_upstream(agent_setup):
+    from museai_acp.prompts import loop_breaker_note
+
+    agent, session, upstream, _ = agent_setup
+    _install_scripted_upstream(
+        upstream,
+        [
+            _tool_tag("read_file", path="missing.txt") * 3,
+            "Stopped retrying.",
+        ],
+    )
+
+    await agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
+
+    assert loop_breaker_note("read_file", 3) in upstream.sent[1]
+
+
+@pytest.mark.asyncio
+async def test_status_reports_version_and_configured_limits(agent_setup):
+    from museai_acp import __version__
+
+    agent, session, upstream, client = agent_setup
+
+    async def fake_status():
+        return SimpleNamespace(authenticated=True, detail="ok", vm_id=None)
+
+    upstream.status = fake_status
+    agent._config.max_tool_rounds = 15
+    agent._config.max_tool_steps = 45
+    agent._config.shell_timeout_sec = 90
+    session.tool_rounds = 7
+    session.tool_steps = 19
+    session.tool_executions = 11
+
+    direct = await agent._status_text(session)
+    assert f"- version: `{__version__}`" in direct
+    assert "- limits: rounds=15, steps=45, shell_timeout=90s" in direct
+    assert "used" not in direct.lower()
+
+    await agent.prompt(session.session_id, [{"type": "text", "text": "/status"}])
+    text = _agent_text(client)
+    assert f"- version: `{__version__}`" in text
+    assert "- limits: rounds=15, steps=45, shell_timeout=90s" in text
+
+
+def test_status_limits_over_jsonrpc(client_factory, workdir):
+    from museai_acp import __version__
+
+    client = client_factory(
+        env={
+            "MUSEAI_MAX_TOOL_ROUNDS": "17",
+            "MUSEAI_MAX_TOOL_STEPS": "53",
+            "MUSEAI_SHELL_TIMEOUT_SEC": "75",
+        }
+    )
+    client.initialize()
+    session = client.new_session(str(workdir))
+    session_id = session["result"]["sessionId"]
+    client.drain_notifications(timeout=1.0)
+
+    client.prompt(session_id, "/status", timeout=60)
+    text = collect_text(client.drain_notifications(timeout=1.5))
+
+    assert f"- version: `{__version__}`" in text
+    assert "- limits: rounds=17, steps=53, shell_timeout=75s" in text
+
+
+@pytest.mark.asyncio
+async def test_help_lists_five_local_tools(agent_setup):
+    agent, session, _, client = agent_setup
+
+    await agent.prompt(session.session_id, [{"type": "text", "text": "/help"}])
+    text = _agent_text(client)
+
+    assert "five local tools" in text
+    assert "four local tools" not in text
+    for tool in ("list_files", "read_file", "search_files", "edit_file", "run_shell"):
+        assert f"- `{tool}`:" in text
+    assert "overwrite=true" in text

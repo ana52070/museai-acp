@@ -21,7 +21,7 @@
 
 | 模式 | 谁在干活 | 本地工具 | muse.ai 云端能力 |
 | :--- | :--- | :--- | :--- |
-| **`local_coding`**（默认） | 你和 muse.ai Agent 对话，但所有文件与 shell 操作都通过 4 个沙箱工具**在你本机**执行 | ✅ `list_files`、`read_file`、`edit_file`、`run_shell` | ❌ 提示词中明确禁止 |
+| **`local_coding`**（默认） | 你和 muse.ai Agent 对话，但所有文件与 shell 操作都通过 5 个沙箱工具**在你本机**执行 | ✅ `list_files`、`read_file`、`search_files`、`edit_file`、`run_shell` | ❌ 提示词中明确禁止 |
 | **`cloud_muse`** | 纯透传：由原生云端 Agent 自己完成 | ❌ | ✅ 云端浏览、Muse Mail、Goals/Tasks、生图 —— 四项均已实测，见下 |
 
 三种审批策略：
@@ -31,6 +31,22 @@
 | **`ask`**（默认） | 自动 | 自动 | **弹窗询问** | **弹窗询问** |
 | `read_only` | 自动 | 自动 | 直接拒绝 | 直接拒绝 |
 | `auto` | 自动 | 自动 | 自动 | 自动 |
+
+### 本地工具与长任务行为
+
+| 工具 | 功能 |
+| :--- | :--- |
+| `list_files` | 列出工作区目录树，默认深度 3。 |
+| `read_file` | 按行号读取文本；默认读取第 1-400 行，默认读取字节上限 128 KiB。 |
+| `search_files` | 在工作区内搜索文本或正则，支持 `path`、`glob`、大小写选项；默认最多返回 50 条匹配。 |
+| `edit_file` | 精确替换文本，支持 `edits` 数组进行同文件多段原子修改；整文件覆盖须显式设置 `overwrite=true`。 |
+| `run_shell` | 在工作区运行命令，默认超时 120 秒；执行期间向工具卡片推送输出快照。 |
+
+一次用户请求内，默认最多执行 30 批工具调用、累计处理 80 个工具调用；每批最多处理前 12 个调用。超出单批上限的调用不会执行，模型会收到提示，在后续批次继续。接近累计或批次上限时，适配器会提醒模型整理已完成项和剩余事项。
+
+本地模式遇到短小、明确表示准备行动、却没有工具调用的回复时，会自动发送继续执行提示。默认允许连续提示 2 次，工具实际执行后重置连续计数；每次用户请求最多自动提示 4 次。耗尽后显示手动发送 `continue` 的提示。
+
+`search_files` 与文件读取一样，在路径沙箱内按 `ask` 和 `read_only` 策略自动放行。多段编辑在审批窗口按顺序展示各段修改，执行完成后展示完整文件的修改前后内容。
 
 ### `cloud_muse` 到底能做什么
 
@@ -65,7 +81,7 @@ flowchart LR
     PIPE["parser.py<br/>流式 &lt;muse_tool&gt; 解析"]
     POOL["thread_pool.py<br/>热会话池（0-2）"]
     SAFE["security.py<br/>realpath 沙箱<br/>命令白名单"]
-    TOOLS["tools.py<br/>4 个原子工具<br/>Unified Diff"]
+    TOOLS["tools.py<br/>5 个原子工具<br/>Unified Diff"]
     TX["transport.py<br/>最小间隔 · 错误分级"]
   end
 
@@ -100,7 +116,14 @@ flowchart LR
 <muse_tool name="edit_file">{"path": "hello.py", "old_text": "", "new_text": "print('hi')\n", "create_if_missing": true}</muse_tool>
 ```
 
-`parser.py` 是流式状态机而非正则：它会**扣留**任何还可能长成 `<muse_tool` 的尾巴，因此半截标签永远不会闪现到聊天正文里；解析完成后作为真正的 `tool_call` 推送，写文件前附带 Unified Diff 供审批。
+`parser.py` 是流式状态机而非正则：它会**扣留**任何还可能长成 `<muse_tool` 的尾巴，因此半截标签永远不会闪现到聊天正文里；解析完成后作为真正的 `tool_call` 推送，写文件前附带修改片段预览供审批。
+
+搜索工作区与同文件多段原子修改的标签示例：
+
+```xml
+<muse_tool name="search_files">{"pattern":"def main","path":".","glob":"*.py"}</muse_tool>
+<muse_tool name="edit_file">{"path":"app.py","edits":[{"old_text":"LIMIT = 1","new_text":"LIMIT = 2"},{"old_text":"DEBUG = True","new_text":"DEBUG = False"}]}</muse_tool>
+```
 
 ---
 
@@ -352,10 +375,13 @@ museai-acp print-codeg-config --mock    # 无账号版本（两种形式都可�
 | `MUSEAI_WARM_POOL_IDLE_TTL_SEC` | `600` | 热线程空闲回收时间。 |
 | `MUSEAI_WARM_POOL_READY_TIMEOUT_SEC` | `90` | 单次预热的超时。 |
 | `MUSEAI_MIN_INTERVAL_MS` | `800` | 上游请求最小间隔（防风控）。 |
-| `MUSEAI_MAX_TOOL_STEPS` | `12` | 单轮工具调用上限，超限即停止。 |
-| `MUSEAI_READ_LIMIT_BYTES` | `65536` | `read_file` 单次返回上限。 |
-| `MUSEAI_SHELL_OUTPUT_LIMIT` | `8000` | shell 合并输出字符上限。 |
-| `MUSEAI_SHELL_TIMEOUT_SEC` | `60` | `run_shell` 超时上限。 |
+| `MUSEAI_MAX_TOOL_ROUNDS` | `30` | 每次用户请求的工具批次上限，取值限制为 1-120。 |
+| `MUSEAI_MAX_CALLS_PER_ROUND` | `12` | 单批工具调用上限，取值限制为 1-32；超出的调用留待模型后续请求。 |
+| `MUSEAI_AUTO_NUDGE_LIMIT` | `2` | 连续自动继续提示上限，取值限制为 0-4；0 关闭，工具实际执行后重置连续计数，每次用户请求总计最多 4 次。 |
+| `MUSEAI_MAX_TOOL_STEPS` | `80` | 每次用户请求累计处理的工具调用上限，取值限制为 1-240；包括拒绝和失败调用。 |
+| `MUSEAI_READ_LIMIT_BYTES` | `131072` | 文件读取字节上限，默认 128 KiB，最小 1024。 |
+| `MUSEAI_SHELL_OUTPUT_LIMIT` | `8000` | shell 最终合并输出的字符上限。 |
+| `MUSEAI_SHELL_TIMEOUT_SEC` | `120` | `run_shell` 的默认超时及单次超时上限，配置取值限制为 1-600 秒。 |
 | `MUSEAI_LIST_MAX_DEPTH` | `3` | `list_files` 深度上限。 |
 | `MUSEAI_REPLY_TIMEOUT_SEC` | `240` | 等待完整回复的最长时间。 |
 | `MUSEAI_FIRST_TOKEN_TIMEOUT_SEC` | `120` | 等待**首个**响应的最长时间。 |
@@ -387,9 +413,9 @@ museai-acp print-codeg-config --mock    # 无账号版本（两种形式都可�
 | 命令 | 作用 |
 | :--- | :--- |
 | `/mode local_coding` \| `/mode cloud_muse` | 会话内切换模式。 |
-| `/status` | 模式、审批策略、热池计数、登录态、cwd。 |
+| `/status` | 显示版本、模式、审批策略、工具批次与调用上限、shell 超时、热池状态、登录态和 cwd。 |
 | `/clear-pool` | 删除热线程并重建池。 |
-| `/help` | 列出命令。 |
+| `/help` | 列出斜杠命令与五个本地工具。 |
 
 ---
 
@@ -397,9 +423,9 @@ museai-acp print-codeg-config --mock    # 无账号版本（两种形式都可�
 
 * **路径沙箱**：每个路径先 `os.path.realpath` 解析，必须位于会话 `cwd` 之内。`../` 穿越与指向外部的符号链接都会被拒绝 —— 校验发生在链接解析**之后**，所以链接无法用来逃逸。
 * **只读命令白名单**：`cat`、`ls`、`dir`、`grep`、`find`、`git status`、`python --version` 等在 `ask` 模式下也必须先通过工作区路径校验，路径参数中的 `../`、绝对路径、`~` 和指向工作区外部的符号链接会被拒绝。`env` / `printenv` 在 `ask` 模式下需要人工审批，不再自动放行。任何含 `|`、`;`、`&&`、`>`、`$()` 或反引号的命令**永不**自动放行，因此白名单首词无法被塞进复合命令里偷跑。
-* **写前审批**：`edit_file` 会先算出 Unified Diff，作为 `session/request_permission` 的内容**先给用户看**，用户允许后才落盘。
+* **写前审批**：需要审批时，`edit_file` 先展示请求中的替换片段；多段编辑逐段展示。用户允许后，工具验证全部修改并原子写入，执行结果展示完整文件的修改前后内容。
 * **凭证零暴露**：任何 cookie / token 都不会被读进提示词、写进日志或发给客户端。`--selftest` 只报告凭证**是否存在**，绝不输出内容。
-* **破坏半径可控**：单轮工具调用有上限，shell 输出首尾截断，超时或取消时按进程树杀子进程。
+* **破坏半径可控**：每次用户请求的工具批次与累计调用数均有上限，shell 输出首尾截断，超时或取消时按进程树杀子进程。
 
 ---
 
@@ -445,7 +471,7 @@ src/museai_acp/
   transport.py     muse-cli Noise 网关的薄适配层
   thread_pool.py   热会话池与清理保证
   parser.py        流式 <muse_tool> 解析器
-  tools.py         4 个工具 + Unified Diff
+  tools.py         5 个工具 + Unified Diff
   security.py      路径沙箱、命令白名单、策略判定
   prompts.py       local_coding / cloud_muse 系统提示词
   mock_gateway.py  离线上游（测试与 UI 联调）

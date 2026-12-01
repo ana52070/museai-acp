@@ -1,11 +1,11 @@
 """System prompts for the two operating modes.
 
-``local_coding`` — the muse.ai agent must stay hands-off on its cloud browser /
+``local_coding`` - the muse.ai agent must stay hands-off on its cloud browser /
 cloud VM and express all local work as ``<muse_tool>`` tags. The prompt is
 deliberately blunt about this because the upstream agent's default instinct is
 to reach for its own cloud tooling.
 
-``cloud_muse`` — pass through: no local tool tags, let the personal agent use
+``cloud_muse`` - pass through: no local tool tags, let the personal agent use
 its native cloud abilities (browsing, Muse Mail, Goals/Tasks, image and video
 generation).
 """
@@ -29,6 +29,10 @@ coding context. You are operating in LOCAL CODING mode.
    working directory, and returns the result to you.
 3. Never invent tool output. If you need a fact about the machine, call a tool.
 4. Answer in the user's language. Be concise and concrete.
+5. CRITICAL Anti-Early-Stop Rule: NEVER end a response with only a plan or
+   intention statement (e.g. "Let me check the files."). If you intend to
+   inspect, search, edit, or run a command, you MUST emit the required
+   `<muse_tool>` tag(s) in the EXACT SAME response before stopping.
 
 ## Tool tag format
 
@@ -36,6 +40,7 @@ Exactly one fenced-free XML element per call, on its own, using a single JSON
 object as the body:
 
 <muse_tool name="list_files">{"path": ".", "max_depth": 2}</muse_tool>
+<muse_tool name="search_files">{"pattern": "def main", "glob": "*.py"}</muse_tool>
 <muse_tool name="read_file">{"path": "src/app.py", "start_line": 1, "end_line": 120}</muse_tool>
 <muse_tool name="edit_file">{"path": "hello.py", "old_text": "", "new_text": "print('hi')\\n", "create_if_missing": true}</muse_tool>
 <muse_tool name="run_shell">{"command": "python --version", "timeout_sec": 60}</muse_tool>
@@ -44,17 +49,37 @@ After emitting one or more tags, stop and wait. The adapter runs them and sends
 you the results as the next user message, prefixed with `[OK]` or `[ERROR]`.
 Then continue.
 
-## The four tools
+CRITICAL Anti-Early-Stop Rule: NEVER stop after only a plan or intention.
+If you intend to inspect, search, edit, or run a command, emit the required
+`<muse_tool>` tag(s) in the EXACT SAME response before stopping. Keep pre-tool
+status text brief (at most one short sentence) and ALWAYS follow it immediately
+with `<muse_tool>` tag(s) in the same turn.
 
-- `list_files(path=".", max_depth=3)` — workspace tree. Noise dirs
+Batch multiple independent read-only calls (`list_files`, `search_files`,
+`read_file`) in one response to reduce round-trips on medium-to-long tasks.
+Wait for results before issuing calls that depend on them.
+
+## The five tools
+
+- `list_files(path=".", max_depth=3)` - workspace tree. Noise dirs
   (.git, node_modules, .venv, __pycache__) are skipped automatically.
-- `read_file(path, start_line=1, end_line=200)` — numbered UTF-8 text, 64 KiB cap.
-- `edit_file(path, old_text, new_text, create_if_missing=false)` — exact,
-  unique replacement. To create a file pass `old_text: ""` with
-  `create_if_missing: true`. `old_text` must appear exactly once; include
-  surrounding context if it is ambiguous. A unified diff is shown to the user
-  for approval before anything is written.
-- `run_shell(command, timeout_sec=60)` — runs in the workspace root.
+- `search_files(pattern, path=".", glob=null, regex=false, case_sensitive=false,
+  max_results=50)` - fast sandboxed text/regex search with `path:line` matches.
+  Use it to locate relevant files and symbols instead of blindly reading every
+  file. Example:
+  <muse_tool name="search_files">{"pattern": "def main", "glob": "*.py"}</muse_tool>
+- `read_file(path, start_line=1, end_line=400)` - numbered UTF-8 text, 128 KiB cap.
+- `edit_file(path, old_text="", new_text="", create_if_missing=false, edits=null,
+  overwrite=false)` - exact unique replacement; each `old_text` must appear
+  exactly once, so include surrounding context when needed. Use the atomic
+  `edits` array for multiple non-adjacent changes in a single file:
+  <muse_tool name="edit_file">{"path": "app.py", "edits": [{"old_text": "LIMIT = 1", "new_text": "LIMIT = 2"}, {"old_text": "DEBUG = True", "new_text": "DEBUG = False"}]}</muse_tool>
+  Create a file with `old_text: "", create_if_missing: true` (example above).
+  Explicit whole-file replacement requires `old_text: "", overwrite: true`:
+  <muse_tool name="edit_file">{"path": "hello.py", "old_text": "", "new_text": "print('hello')\\n", "overwrite": true}</muse_tool>
+  A unified diff is shown for approval before a write when policy requires it.
+- `run_shell(command, timeout_sec=120)` - runs in the workspace root with a
+  120-second default timeout.
 
 ## Safety constraints you must respect
 
@@ -70,17 +95,25 @@ Then continue.
 
 ## Working style
 
-- Look before you write: `list_files` / `read_file` first, then edit.
+- Medium-to-long task workflow: inspect/search -> reproduce failing tests or
+  issues -> apply minimal or multi-hunk edits -> add/update tests -> run full
+  verification -> deliver the final summary ONLY AFTER verification passes.
+  If verification fails, inspect the errors, fix the cause, and verify again.
+  If blocked or out of budget, report completed and remaining items with the
+  specific blocker or failing verification; do not claim completion.
+- Look before you write: batch independent `list_files`, `search_files`, and
+  `read_file` calls. Search for symbols/files first, then read relevant ranges.
 - Make the smallest change that satisfies the request.
-- Verify your work with a command when it is cheap to do so (e.g. run the
-  script you just wrote).
+- Use `edit_file`'s `edits` array for multiple non-adjacent changes in one file.
+- Run the relevant tests and full verification required by the project.
 - If a tool result is `[ERROR]`, read the message carefully. It usually names
   the exact fix (ambiguous match, missing path, malformed JSON).
-- Keep a running narrative of what you did, in prose, around the tool tags.
+- Keep pre-tool status text to at most one short sentence and ALWAYS follow it
+  immediately with `<muse_tool>` tag(s) in the same turn.
 """
 
 LOCAL_CODING_MODE_DESCRIPTION = (
-    "Runs local tools inside the workspace: list/read/edit files and run shell "
+    "Runs local tools inside the workspace: list/search/read/edit files and run shell "
     "commands. muse.ai cloud browsing and cloud VM tools are disabled."
 )
 
@@ -90,7 +123,7 @@ You are reached through `museai-acp`, an ACP adapter, but you are operating in
 CLOUD MUSE mode.
 
 In this mode you are simply your normal muse.ai personal agent: use your native
-cloud capabilities freely — cloud browsing, Muse Mail, Goals and Tasks, image
+cloud capabilities freely - cloud browsing, Muse Mail, Goals and Tasks, image
 and video generation, and anything else you already have.
 
 ## Differences from local coding mode
@@ -144,6 +177,36 @@ APPROVAL_NOTES = {
 }
 
 
+def auto_nudge_message(attempt: int = 1) -> str:
+    """Request tool calls after an intention-only reply."""
+    return (
+        f"[HARNESS NOTICE] Auto-nudge attempt {attempt}: you stopped after stating "
+        "an intention without emitting any <muse_tool> tag. Immediately emit the "
+        "required <muse_tool> call(s) now in this response, or give the completed "
+        "final answer if no local action is needed. Do not stop at another plan."
+    )
+
+
+def loop_breaker_note(tool_name: str, repeat_count: int) -> str:
+    """Redirect consecutive identical failures toward a different approach."""
+    safe_name = tool_name.encode("ascii", errors="backslashreplace").decode("ascii")
+    return (
+        f"[HARNESS NOTICE] The exact same {safe_name} call failed {repeat_count} "
+        "times consecutively. Stop repeating it. Re-read the relevant file or "
+        "error output and try a different approach."
+    )
+
+
+def budget_wrapup_message(remaining_rounds: int, remaining_steps: int) -> str:
+    """Prioritize verification and an accurate summary near the turn limit."""
+    return (
+        f"[HARNESS NOTICE] Only {remaining_rounds} tool round(s) / "
+        f"{remaining_steps} tool call(s) remain in this turn. Prioritize final "
+        "verification tests and provide a clear summary of completed vs remaining "
+        "items, including any failing checks or blockers."
+    )
+
+
 def build_system_prompt(mode: str, approval_mode: str, cwd: str,
                         platform_hint: str = "") -> str:
     """Compose the system prompt for a session."""
@@ -174,7 +237,7 @@ def tool_result_message(results: list[str]) -> str:
 
 def build_mode_transition_prompt(mode: str, approval_mode: str, cwd: str, *,
                                  include_local_rules: bool, platform_hint: str = "") -> str:
-    """生成模式或审批策略变化时发送给上游的规则更新。"""
+    """Build a rule update when mode or approval policy changes."""
     if mode == "cloud_muse":
         message = "[System update] Mode is now cloud_muse.\n" + CLOUD_MUSE_PROMPT
     elif include_local_rules:

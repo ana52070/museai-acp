@@ -652,3 +652,179 @@ def test_truncate_middle_keeps_both_ends():
 
 def test_truncate_middle_noop_when_short():
     assert truncate_middle("short", 100) == "short"
+
+
+# Local coding harness regressions.
+def test_search_literal_regex_and_filters(workspace: Path):
+    from museai_acp.tools import search_files
+
+    (workspace / "src" / "match.py").write_text("Alpha 12\nalpha 34\n", encoding="utf-8")
+    literal = search_files(str(workspace), "ALPHA")
+    assert literal.ok and literal.meta["matches"] == 2
+    assert "src/match.py:1: Alpha 12" in literal.output
+    assert search_files(str(workspace), r"Alpha \d+", regex=True).meta["matches"] == 2
+    assert search_files(str(workspace), "Alpha", case_sensitive=True).meta["matches"] == 1
+    assert search_files(str(workspace), "alpha", glob="*.md").meta["matches"] == 0
+    assert search_files(str(workspace), "alpha", glob="src/*.py").meta["matches"] == 2
+    assert search_files(str(workspace), "alpha", path="src/match.py").meta["matches"] == 2
+    assert "invalid regex" in search_files(str(workspace), "[", regex=True).output
+    assert not search_files(str(workspace), "").ok
+    assert not search_files(str(workspace), "x", path="missing").ok
+    assert not search_files(str(workspace), "x", path="../").ok
+
+
+def test_search_skips_noise_binary_and_large_files(workspace: Path):
+    from museai_acp.tools import search_files
+
+    (workspace / ".git" / "secret").write_text("needle", encoding="utf-8")
+    (workspace / "__pycache__").mkdir()
+    (workspace / "__pycache__" / "cache").write_text("needle", encoding="utf-8")
+    (workspace / "binary").write_bytes(b"needle\x00")
+    (workspace / "large").write_bytes(b"needle" + b"x" * (1024 * 1024))
+    result = search_files(str(workspace), "needle")
+    assert result.ok and result.meta["matches"] == 0
+    assert result.meta["truncated"] is False
+    assert "no matches" in result.output
+
+
+def test_search_external_symlink(workspace: Path, tmp_path_factory):
+    from museai_acp.tools import search_files
+
+    outside = tmp_path_factory.mktemp("search-outside")
+    (outside / "secret").write_text("needle", encoding="utf-8")
+    try:
+        (workspace / "escape").symlink_to(outside, target_is_directory=True)
+        (workspace / "escape-file").symlink_to(outside / "secret")
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlinks unavailable")
+    assert not search_files(str(workspace), "needle", path="escape").ok
+    assert search_files(str(workspace), "needle").meta["matches"] == 0
+
+
+@pytest.mark.parametrize(("limit", "expected"), [(0, 1), (3, 3), (999, 200)])
+def test_search_limits_and_dispatch(workspace: Path, limit, expected):
+    (workspace / "matches").write_text(("needle" + "x" * 300 + "\n") * 205, encoding="utf-8")
+    result = dispatch_tool(str(workspace), "search_files", {"pattern": "needle", "max_results": limit})
+    assert result.ok and result.meta["matches"] == expected
+    assert result.meta["truncated"] is True
+    assert "truncated" in result.output
+    assert len(result.output.splitlines()[0].split(": ", 1)[1]) <= 243
+
+
+@pytest.mark.parametrize("mode", [ApprovalMode.ASK, ApprovalMode.READ_ONLY])
+def test_search_auto_approval(mode):
+    assert should_auto_approve("search_files", mode=mode)
+
+
+def test_edit_multiple_hunks_and_meta(workspace: Path, monkeypatch):
+    target = workspace / "README.md"
+    before = target.read_text(encoding="utf-8")
+    original_replace = os.replace
+    replacements = []
+
+    def replace(source, destination):
+        assert target.read_text(encoding="utf-8") == before
+        replacements.append(destination)
+        original_replace(source, destination)
+
+    monkeypatch.setattr("museai_acp.tools.os.replace", replace)
+    result = dispatch_tool(str(workspace), "edit_file", {
+        "path": "README.md", "edits": [
+            {"old_text": "demo", "new_text": "first"},
+            {"old_text": "first", "new_text": "final"},
+        ],
+    })
+    assert result.ok and len(replacements) == 1
+    assert result.meta["before"] == before
+    assert result.meta["after"] == "# final\n" == target.read_text(encoding="utf-8")
+    assert result.diff == make_unified_diff(before, "# final\n", "README.md")
+
+
+@pytest.mark.parametrize("second", ["missing", "#"])
+def test_edit_hunk_failure_never_writes(workspace: Path, monkeypatch, second):
+    target = workspace / "README.md"
+    before = target.read_bytes()
+
+    def unexpected_write(*args, **kwargs):
+        pytest.fail("Failed hunks must not write a temporary file")
+
+    monkeypatch.setattr("museai_acp.tools.tempfile.mkstemp", unexpected_write)
+    result = edit_file(str(workspace), "README.md", edits=[
+        {"old_text": "demo", "new_text": "# changed"},
+        {"old_text": second, "new_text": "bad"},
+    ])
+    assert not result.ok and "#2" in result.output
+    assert target.read_bytes() == before
+
+
+@pytest.mark.parametrize("edits", ["bad", {}, [1], [{}], [{"old_text": "", "new_text": "x"}], [{"old_text": "demo", "new_text": 1}]])
+def test_edit_validates_hunks(workspace: Path, edits):
+    before = (workspace / "README.md").read_bytes()
+    assert not edit_file(str(workspace), "README.md", edits=edits).ok
+    assert (workspace / "README.md").read_bytes() == before
+
+
+def test_edit_overwrite_and_missing_hunks(workspace: Path):
+    assert not edit_file(str(workspace), "README.md", new_text="new").ok
+    result = dispatch_tool(str(workspace), "edit_file", {"path": "README.md", "new_text": "new", "overwrite": True})
+    assert result.ok and result.meta["before"] == "# demo\n"
+    assert result.meta["after"] == "new"
+    assert not edit_file(str(workspace), "missing", create_if_missing=True,
+                         edits=[{"old_text": "x", "new_text": "y"}]).ok
+    assert not (workspace / "missing").exists()
+
+
+@pytest.mark.parametrize("via_dispatch", [False, True])
+def test_shell_incremental_output(workspace: Path, via_dispatch):
+    script = workspace / "stream.py"
+    script.write_text("import time\nprint('first', flush=True)\ntime.sleep(1.3)\nprint('second', flush=True)\ntime.sleep(1.3)\n", encoding="utf-8")
+    command = f'"{sys.executable}" stream.py'
+    updates = []
+    started = time.monotonic()
+
+    def callback(output):
+        updates.append((time.monotonic() - started, output))
+
+    if via_dispatch:
+        result = dispatch_tool(str(workspace), "run_shell", {"command": command}, on_output=callback)
+    else:
+        result = run_shell(str(workspace), command, on_output=callback)
+    assert result.ok
+    assert len(updates) >= 2
+    assert updates[0][0] < 1.3
+    assert "first" in updates[0][1] and "second" not in updates[0][1]
+    assert "second" in updates[-1][1]
+
+
+def test_shell_callback_failure_is_ignored(workspace: Path):
+    def callback(output):
+        raise RuntimeError("callback failed")
+
+    command = f'"{sys.executable}" -c "import time; print(123, flush=True); time.sleep(0.6)"'
+    assert run_shell(str(workspace), command, on_output=callback).ok
+
+
+def test_harness_defaults_and_env(monkeypatch):
+    fields = {"max_tool_rounds": (30, 1, 120), "max_tool_steps": (80, 1, 240),
+              "max_calls_per_round": (12, 1, 32), "shell_timeout_sec": (120, 1, 600),
+              "auto_nudge_limit": (2, 0, 4)}
+    for name in (*fields, "read_limit_bytes"):
+        monkeypatch.delenv("MUSEAI_" + name.upper(), raising=False)
+    defaults = Config(cookies_file=Path("cookies"), tokens_file=Path("tokens"), muse_config_file=Path("config"))
+    for name, (default, minimum, maximum) in fields.items():
+        assert getattr(defaults, name) == getattr(load_config(), name) == default
+        key = "MUSEAI_" + name.upper()
+        for raw, expected in [("3", 3), ("-10", minimum), ("9999", maximum), ("bad", default)]:
+            monkeypatch.setenv(key, raw)
+            assert getattr(load_config(), name) == expected
+        monkeypatch.delenv(key)
+    assert defaults.read_limit_bytes == load_config().read_limit_bytes == 128 * 1024
+
+
+def test_read_expanded_defaults(workspace: Path):
+    (workspace / "lines").write_text("x\n" * 500, encoding="utf-8")
+    assert read_file(str(workspace), "lines").meta["shown"] == [1, 400]
+    assert read_file(str(workspace), "lines", 50, 0).meta["shown"] == [50, 449]
+    assert dispatch_tool(str(workspace), "read_file", {"path": "lines"}).meta["shown"] == [1, 400]
+    (workspace / "big").write_text("x" * 100000, encoding="utf-8")
+    assert read_file(str(workspace), "big").meta["truncated"] is False

@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import platform
+import re
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -37,8 +39,11 @@ from .prompts import (
     APPROVAL_READ_ONLY_DESCRIPTION,
     CLOUD_MUSE_MODE_DESCRIPTION,
     LOCAL_CODING_MODE_DESCRIPTION,
+    auto_nudge_message,
+    budget_wrapup_message,
     build_mode_transition_prompt,
     build_system_prompt,
+    loop_breaker_note,
     tool_result_message,
 )
 from .security import (
@@ -50,7 +55,7 @@ from .security import (
     should_auto_approve,
 )
 from .thread_pool import WarmThreadPool
-from .tools import dispatch_tool
+from .tools import TOOL_NAMES, dispatch_tool
 from .transport import AuthRequired, Cancelled, ReplyChunk, Upstream, UpstreamError
 
 log = logging.getLogger("museai_acp.server")
@@ -95,6 +100,8 @@ class Session:
     cancel: asyncio.Event = field(default_factory=asyncio.Event)
     busy: bool = False
     tool_steps: int = 0
+    tool_rounds: int = 0
+    tool_executions: int = 0
 
     # tools the user chose "allow always" for, within this session
     trusted: set[str] = field(default_factory=set)
@@ -103,6 +110,8 @@ class Session:
         self.cancel = asyncio.Event()
         self.busy = False
         self.tool_steps = 0
+        self.tool_rounds = 0
+        self.tool_executions = 0
 
 
 def _now() -> float:
@@ -391,7 +400,7 @@ class MuseAIAgent(Agent):
         return acp.SetSessionModeResponse()
 
     async def set_config_option(self, config_id: str, session_id: str,
-                               value, **kwargs):
+                                value, **kwargs):
         session = self._sessions.get(session_id)
         if session is None:
             raise RequestError.invalid_params({"detail": f"unknown session {session_id}"})
@@ -513,6 +522,10 @@ class MuseAIAgent(Agent):
         """Drive the upstream stream <-> local tool loop for one turn."""
         pending = text
         session.tool_steps = 0
+        session.tool_rounds = 0
+        session.tool_executions = 0
+        consecutive_nudges = 0
+        total_nudges = 0
 
         while True:
             if cancel.is_set():
@@ -526,35 +539,91 @@ class MuseAIAgent(Agent):
                 raise Cancelled()
 
             if not calls:
-                if (self._upstream.name != "mock" and reply.strip()
-                        and len(reply.strip()) < 120 and reply.strip().endswith((":", "："))):
+                intentional = (
+                    self._upstream.name != "mock"
+                    and _should_auto_nudge(reply)
+                )
+                if intentional:
+                    has_budget = (
+                        session.tool_rounds < self._config.max_tool_rounds
+                        and session.tool_steps < self._config.max_tool_steps
+                    )
+                    if (
+                        consecutive_nudges < self._config.auto_nudge_limit
+                        and total_nudges < 4
+                        and has_budget
+                    ):
+                        consecutive_nudges += 1
+                        total_nudges += 1
+                        pending = auto_nudge_message(consecutive_nudges)
+                        continue
+
                     log.warning("upstream stopped before emitting a tool call")
                     await self._chunk(
                         session.session_id,
                         "\n\n_(muse.ai stopped before emitting a tool call; "
                         "send 'continue' to retry.)_",
                     )
-                # No tool call: the turn is finished.
+
                 if not plain_text.strip() and not reply.strip():
                     await self._chunk(
                         session.session_id, "(muse.ai returned an empty reply)"
                     )
                 return
 
+            if session.tool_rounds >= self._config.max_tool_rounds:
+                await self._chunk(
+                    session.session_id,
+                    "\n\n_Stopped: this turn reached the tool-round budget of "
+                    f"{self._config.max_tool_rounds}. Send a follow-up message to "
+                    "continue._\n",
+                )
+                return
+
+            requested_count = len(calls)
+            calls = calls[:self._config.max_calls_per_round]
+            truncated_count = requested_count - len(calls)
+
             if session.tool_steps + len(calls) > self._config.max_tool_steps:
                 await self._chunk(
                     session.session_id,
-                    f"\n\n_Stopped: this turn reached the tool-call budget of "
+                    "\n\n_Stopped: this turn reached the tool-call budget of "
                     f"{self._config.max_tool_steps}. Send a follow-up message to "
                     "continue._\n",
                 )
                 return
 
+            executions_before = session.tool_executions
+            session.tool_rounds += 1
             results = await self._execute_calls(session, calls)
+
             if cancel.is_set():
                 raise Cancelled()
 
             session.tool_steps += len(calls)
+            if session.tool_executions > executions_before:
+                consecutive_nudges = 0
+
+            if truncated_count:
+                results.append(
+                    f"[ERROR] Per-round call limit "
+                    f"{self._config.max_calls_per_round}: "
+                    f"executed only the first {len(calls)} calls; "
+                    f"{truncated_count} remaining calls were truncated and were "
+                    "not executed. Continue with those calls next round."
+                )
+
+            remaining_rounds = (
+                self._config.max_tool_rounds - session.tool_rounds
+            )
+            remaining_steps = (
+                self._config.max_tool_steps - session.tool_steps
+            )
+            if remaining_rounds <= 2 or remaining_steps <= 6:
+                results.append(
+                    budget_wrapup_message(remaining_rounds, remaining_steps)
+                )
+
             pending = tool_result_message(results)
 
     async def _send_upstream(self, session: Session, text: str,
@@ -665,11 +734,36 @@ class MuseAIAgent(Agent):
                              calls: list[ToolCall]) -> list[str]:
         """Run the parsed calls in order, each behind its own approval gate."""
         results: list[str] = []
+        last_failed_key: tuple[str, str] | None = None
+        repeat_count = 0
+
         for call in calls:
             result_text = await self._execute_one(session, call)
+            key = (
+                call.name,
+                json.dumps(
+                    call.arguments,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                ),
+            )
+
+            if result_text.startswith("[ERROR]"):
+                repeat_count = repeat_count + 1 if key == last_failed_key else 1
+                last_failed_key = key
+                if repeat_count >= 3:
+                    result_text += (
+                        "\n\n" + loop_breaker_note(call.name, repeat_count)
+                    )
+            else:
+                last_failed_key = None
+                repeat_count = 0
+
             results.append(result_text)
             if session.cancel.is_set():
                 break
+
         return results
 
     async def _execute_one(self, session: Session, call: ToolCall) -> str:
@@ -736,20 +830,71 @@ class MuseAIAgent(Agent):
             await cancel.wait()
             cancel_flag.set()
 
+        loop = asyncio.get_running_loop()
+        progress_queue: asyncio.Queue[str | None] = asyncio.Queue()
+        progress_closed = False
+
+        def enqueue_output(snapshot: str) -> None:
+            if not progress_closed:
+                progress_queue.put_nowait(snapshot)
+
+        def on_output(snapshot: str) -> None:
+            loop.call_soon_threadsafe(enqueue_output, snapshot)
+
+        async def drain_progress() -> None:
+            while True:
+                snapshot = await progress_queue.get()
+                if snapshot is None:
+                    return
+                await self._update(
+                    session.session_id,
+                    acp.schema.ToolCallProgress(
+                        tool_call_id=tool_call_id,
+                        status="in_progress",
+                        content=[
+                            acp.schema.ContentToolCallContent(
+                                type="content",
+                                content=acp.schema.TextContentBlock(
+                                    type="text", text=snapshot
+                                ),
+                            )
+                        ],
+                    ),
+                )
+
+        progress_task = asyncio.create_task(drain_progress())
         watcher = asyncio.create_task(watch_cancel())
         try:
-            result = await asyncio.get_running_loop().run_in_executor(
+            result = await loop.run_in_executor(
                 None,
                 lambda: dispatch_tool(
-                    session.cwd, call.name, call.arguments, config=self._config,
+                    session.cwd,
+                    call.name,
+                    call.arguments,
+                    config=self._config,
                     cancel_event=cancel_flag,
+                    on_output=on_output if call.name == "run_shell" else None,
                 ),
             )
+            session.tool_executions += 1
         finally:
-            cancel_flag.set()
-            watcher.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await watcher
+            try:
+                cancel_flag.set()
+                watcher.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await watcher
+            finally:
+                barrier = loop.create_future()
+
+                def finish_progress() -> None:
+                    nonlocal progress_closed
+                    progress_closed = True
+                    progress_queue.put_nowait(None)
+                    barrier.set_result(None)
+
+                loop.call_soon_threadsafe(finish_progress)
+                await barrier
+                await progress_task
 
         # 4. report
         await self._update(
@@ -773,13 +918,12 @@ class MuseAIAgent(Agent):
         command = str(call.arguments.get("command") or "")
         tool = call.name
 
-        if tool not in {"list_files", "read_file", "edit_file", "run_shell"}:
+        if tool not in TOOL_NAMES:
             return False, (
-                f"unknown tool {tool!r}. Available: list_files, read_file, "
-                "edit_file, run_shell"
+                f"unknown tool {tool!r}. Available: {', '.join(TOOL_NAMES)}"
             )
 
-        if tool in {"read_file", "edit_file", "list_files"}:
+        if tool in {"read_file", "edit_file", "list_files", "search_files"}:
             path = str(call.arguments.get("path") or ".")
             try:
                 resolve_in_workspace(
@@ -924,8 +1068,12 @@ class MuseAIAgent(Agent):
         lines = [
             "**museai-acp status**",
             "",
+            f"- version: `{__version__}`",
             f"- mode: `{session.mode}`",
             f"- approval: `{session.approval.value}`",
+            f"- limits: rounds={self._config.max_tool_rounds}, "
+            f"steps={self._config.max_tool_steps}, "
+            f"shell_timeout={self._config.shell_timeout_sec}s",
             f"- warm pool: {pool}",
             f"- upstream: `{self._upstream.name}`",
             f"- authenticated: `{status.authenticated}` — {status.detail}",
@@ -989,6 +1137,33 @@ def _short_time() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _should_auto_nudge(reply: str) -> bool:
+    text = reply.strip()
+    if not text or len(text) > 260 or len(text.splitlines()) > 3:
+        return False
+    if text.endswith(("?", "？")):
+        return False
+
+    folded = text.casefold()
+    if any(signal in folded for signal in (
+        "已完成", "全部通过", "已经完成", "任务完成", "完成了",
+    )):
+        return False
+    if re.search(
+        r"\b(?:done|completed|finished)\b|\ball\s+tests\s+passed\b",
+        folded,
+    ):
+        return False
+
+    return (
+        any(intent in folded for intent in (
+            "先查看", "先梳理", "先检查", "先复现", "接下来",
+            "let me", "i will",
+        ))
+        or text.endswith((":", "：", "...", "…"))
+    )
+
+
 def _flatten_prompt(prompt: list) -> str:
     """Join the text blocks of an ACP prompt into one string."""
     if isinstance(prompt, str):
@@ -1017,6 +1192,8 @@ def _describe_call(call: ToolCall) -> tuple[str, str]:
         return f"List {args.get('path', '.')}", "read"
     if call.name == "read_file":
         return f"Read {args.get('path', '?')}", "read"
+    if call.name == "search_files":
+        return f"Search {args.get('path') or '.'}", "search"
     if call.name == "edit_file":
         path = args.get("path", "?")
         verb = "Create" if args.get("create_if_missing") and not args.get("old_text") else "Edit"
@@ -1032,6 +1209,32 @@ def _preview_content(call: ToolCall) -> list | None:
     """Rich content for the approval dialog: a diff for edits, else the args."""
     if call.name == "edit_file":
         path = str(call.arguments.get("path", "?"))
+        edits = call.arguments.get("edits")
+        if isinstance(edits, list):
+            if edits and all(
+                isinstance(edit, dict)
+                and isinstance(edit.get("old_text"), str)
+                and isinstance(edit.get("new_text"), str)
+                for edit in edits
+            ):
+                return [
+                    acp.schema.FileEditToolCallContent(
+                        type="diff",
+                        path=path,
+                        old_text=edit["old_text"] or None,
+                        new_text=edit["new_text"],
+                    )
+                    for edit in edits
+                ]
+            return [
+                acp.schema.ContentToolCallContent(
+                    type="content",
+                    content=acp.schema.TextContentBlock(
+                        type="text",
+                        text=json.dumps(call.arguments, ensure_ascii=False),
+                    ),
+                )
+            ]
         old_text = str(call.arguments.get("old_text") or "")
         new_text = str(call.arguments.get("new_text") or "")
         return [
@@ -1054,12 +1257,18 @@ def _preview_content(call: ToolCall) -> list | None:
 def _content_for(call: ToolCall, result) -> list | None:
     """Completion content: a diff for edits, else the (truncated) output."""
     if call.name == "edit_file" and result.diff:
+        before = result.meta.get(
+            "before", str(call.arguments.get("old_text") or "")
+        )
+        after = result.meta.get(
+            "after", str(call.arguments.get("new_text") or "")
+        )
         return [
             acp.schema.FileEditToolCallContent(
                 type="diff",
                 path=str(call.arguments.get("path", "?")),
-                old_text=str(call.arguments.get("old_text") or "") or None,
-                new_text=str(call.arguments.get("new_text") or ""),
+                old_text=str(before) or None,
+                new_text=str(after),
             )
         ]
     text = result.output
@@ -1084,8 +1293,14 @@ def _help_text() -> str:
     lines.extend(
         [
             "",
-            "Modes: `local_coding` uses the four local tools in your workspace; "
+            "Modes: `local_coding` uses the five local tools in your workspace; "
             "`cloud_muse` passes everything to the muse.ai cloud agent.",
+            "- `list_files`: list the workspace directory tree.",
+            "- `read_file`: read numbered file lines.",
+            "- `search_files`: search workspace text or regular expressions.",
+            "- `edit_file`: apply exact replacements or atomic multi-hunk edits; "
+            "whole-file replacement requires overwrite=true.",
+            "- `run_shell`: run workspace commands with streaming progress.",
             "Approval: `ask` prompts for writes and general shell commands, "
             "`read_only` refuses them, `auto` allows everything.",
         ]
