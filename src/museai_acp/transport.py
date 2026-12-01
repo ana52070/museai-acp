@@ -25,6 +25,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
+from . import proxy
 from .config import Config
 
 log = logging.getLogger("museai_acp.transport")
@@ -203,6 +204,11 @@ class MuseCliTransport:
 
     def _connect_blocking(self) -> Any:
         muse_cli_cli, _ = self._ensure_imported()
+        # muse-cli builds its own Gateway and WebSocket, so the only place a proxy
+        # can be injected is curl_cffi itself. Without this, hosts that need a
+        # proxy to reach meta.com infrastructure see login succeed (browsers and
+        # Invoke-WebRequest honour the system proxy) while the gateway times out.
+        proxy.install()
         try:
             cfg = muse_cli_cli.load_config()
             # Honour our own cookies path if the user pointed us elsewhere.

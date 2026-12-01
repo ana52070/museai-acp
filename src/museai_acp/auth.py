@@ -122,10 +122,13 @@ class CookieJar:
 def parse_cookies(raw: str) -> CookieJar:
     """Parse whatever the user pasted into a :class:`CookieJar`.
 
-    Three shapes are accepted, matching ``muse_cli.gateway.load_cookies``:
+    Four shapes are accepted:
 
-    * ``hatch_sess=abc; datr=def`` - a ``Cookie:`` header value (most common:
-      DevTools and the Network panel both hand you this);
+    * a bare cookie **value** with no name, e.g. just the `hatch_sess` string.
+      This is what the docs tell people to copy ("copy the value"), and what you
+      get from double-clicking the Value cell in DevTools, so it must work;
+    * ``hatch_sess=abc; datr=def`` - a ``Cookie:`` header value (what the Network
+      panel and curl hand you);
     * a Netscape jar (what a "export cookies" browser extension writes);
     * ``{"cookies": {"hatch_sess": "abc"}}`` or a flat JSON object.
 
@@ -140,7 +143,27 @@ def parse_cookies(raw: str) -> CookieJar:
         return _parse_json(text)
     if _looks_like_netscape(text):
         return _parse_netscape(text)
+    if _is_bare_value(text):
+        # No '=' anywhere: treat the whole thing as the session cookie itself.
+        return CookieJar(pairs={REQUIRED_COOKIE: text}, source="bare value")
     return _parse_pairs(text)
+
+
+def _is_bare_value(text: str) -> bool:
+    """True when the paste is a single opaque token rather than name=value pairs.
+
+    A `hatch_sess` value looks like
+    ``<uuid>.v1%3A<base64-ish>%3A<more>.<signature>`` -- no '=', no ';'. Someone
+    who copies it from the Value column gets exactly that, and rejecting it with
+    "could not find any name=value pairs" is unhelpful when we know perfectly well
+    which cookie it must be.
+    """
+    if "=" in text or ";" in text:
+        return False
+    if any(ch.isspace() for ch in text):
+        # Whitespace-separated words are prose or a mis-paste, not a token.
+        return False
+    return len(text) >= 16
 
 
 # Invisible characters that survive copy-paste and would otherwise end up inside
@@ -347,6 +370,11 @@ def verify(
                 "the HTTP client muse-cli depends on is missing "
                 f"({exc}). Reinstall with `uv sync`."
             ) from exc
+        # Route the verification through the same proxy the chat path will use, so
+        # a login that succeeds here cannot then fail to connect.
+        from . import proxy
+
+        proxy.install()
         http = curl_requests
 
     header = jar.cookie_header()

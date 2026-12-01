@@ -1,6 +1,6 @@
-# museai-acp v0.1.2
+# museai-acp v0.1.3
 
-**Third cut of the first public release.** An ACP (Agent Client Protocol) adapter that puts your own
+**Fourth cut of the first public release.** An ACP (Agent Client Protocol) adapter that puts your own
 [muse.ai](https://muse.ai) personal agent inside Codeg and Zed — single process, no public
 tunnel, no headless browser.
 
@@ -118,13 +118,31 @@ The full table, plus the security model and the risks section, is in the
 | Gate | Result |
 | :--- | :--- |
 | `ruff check .` | clean |
-| `pytest` | **222 passed** |
-| `museai-acp --selftest` | `ok: true` — 10 pass, 0 fail, 1 skip (`muse_login`, no credentials on the build host) |
+| `pytest` | **242 passed, 1 skipped** (the skip is a POSIX-only assertion) |
+| `museai-acp --selftest` | **`ok: true` — 11 pass, 0 fail, 0 skip**, with a real account |
 | `scripts/e2e_codeg_browser.py` | 37 passed, 0 failed (CI: 28 passed / 1 skipped — no Codeg transcript there) |
 | Login flow E2E against a local muse.ai stand-in | 19 checks pass — paste, verify, save, whoami, reject bad cookie, logout |
-| `uv build` | `museai_acp-0.1.2-py3-none-any.whl` + `sdist` |
+| **Live muse.ai conversation** | **PASS** — gateway connected in 0.9 s, first token in 3.3 s, exact reply received |
+| **Live muse.ai tool loop** | **PASS** — 1 permission prompt, `edit_file` + `read_file`, real file written and read back, `end_turn` in 9.8 s |
+| `uv build` | `museai_acp-0.1.3-py3-none-any.whl` + `sdist` |
 | Live Codeg UI E2E (`--mock`) | 4 scenarios pass — see [`E2E_TEST_REPORT.md`](E2E_TEST_REPORT.md) |
-| Live muse.ai turn | **skipped** — no account on the build host (but the endpoint *is* reachable from it: a bogus `hatch_sess` is answered with a genuine HTTP 401) |
+
+### Added in v0.1.3 — proxy support (this one really mattered)
+
+`curl_cffi` does not read the Windows system proxy, and its `WebSocket.connect()` accepts a
+`proxies=` argument but **silently ignores it** — verified by pointing it at a dead proxy and still
+watching it burn the full 20 s timeout. The failure mode was nasty: `museai-acp login` succeeded
+(browsers and `Invoke-WebRequest` do honour the system proxy) while the chat connection timed out,
+which reads like a server fault rather than a routing one.
+
+The adapter now resolves a proxy from `MUSEAI_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`, then the Windows
+registry, and injects it at the libcurl level via `curl_options`, which is the only channel that
+actually reaches the WebSocket. `MUSEAI_NO_PROXY=*` forces a direct connection. On the machine where
+this was found, that turned a hard timeout into a 0.9 s connect.
+
+Also in this release: `login` accepts a **bare cookie value** (no `name=` prefix). The docs told people
+to copy the value, and DevTools' Value column gives you exactly that — but the parser insisted on
+`name=value` and rejected it. Both forms work now.
 
 ### Added in v0.1.2 — a real login command
 
@@ -173,8 +191,8 @@ is ASCII.
   does not need editing for every release.
 
 If you already installed v0.1.0 and ran `print-codeg-config`, that config would not have registered —
-use v0.1.2. The ACP server, transport, pool, parser, tools and security layers are unchanged since
-v0.1.0; what changed is the CLI: the config generator (v0.1.1) and login (v0.1.2).
+use v0.1.3. The ACP server, transport, pool, parser, tools and security layers are unchanged since
+v0.1.0; what changed is the CLI: the config generator (v0.1.1), login (v0.1.2) and proxy support (v0.1.3).
 
 ## Known limitations
 

@@ -246,10 +246,29 @@ Every setting is an environment variable, so it can be passed through a client's
 | `MUSEAI_FIRST_TOKEN_TIMEOUT_SEC` | `120` | Longest wait for *any* reply before giving up. |
 | `MUSEAI_REPLY_POLL_SEC` | `1.0` | History poll interval while a reply streams. |
 | `MUSEAI_ALLOW_OUTSIDE_CWD` | `false` | Escape hatch for the path sandbox. Leave off. |
+| `MUSEAI_PROXY` | auto | Proxy for the upstream. Defaults to `HTTPS_PROXY`, then the Windows system proxy. |
 | `MUSEAI_MOCK` | `false` | Same as `--mock`. |
 | `MUSEAI_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`. |
 | `MUSE_COOKIES_FILE` | muse-cli default | Override the cookie file location. |
 | `MUSE_CLI_CONFIG_DIR` | `~/.config/muse-cli` | Override muse-cli's config dir. |
+
+### Behind a proxy
+
+If your machine needs a proxy to reach meta.com infrastructure (a corporate proxy, or a local
+VPN client), the adapter picks it up automatically:
+
+1. `MUSEAI_PROXY`, then `HTTPS_PROXY` / `ALL_PROXY` (upper or lower case);
+2. otherwise the Windows system proxy from the registry.
+
+Set `MUSEAI_NO_PROXY=*` to force a direct connection. A bare `host:port` is accepted and gets an
+`http://` prefix.
+
+This matters more than it sounds. `curl_cffi` — the HTTP client `muse-cli` uses — does **not** read the
+Windows system proxy on its own, and its `WebSocket.connect()` accepts a `proxies=` argument but
+silently ignores it. Without the handling above the symptom is misleading: `museai-acp login` succeeds
+(because browsers and `Invoke-WebRequest` do honour the system proxy) while the chat connection times
+out, which looks like a server fault. The adapter now sets the proxy at the libcurl level, which is the
+only thing that actually reaches the WebSocket.
 
 ### Slash commands
 

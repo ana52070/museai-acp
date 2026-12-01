@@ -237,10 +237,26 @@ museai-acp print-codeg-config --mock    # 无账号版本
 | `MUSEAI_FIRST_TOKEN_TIMEOUT_SEC` | `120` | 等待**首个**响应的最长时间。 |
 | `MUSEAI_REPLY_POLL_SEC` | `1.0` | 流式期间的历史轮询间隔。 |
 | `MUSEAI_ALLOW_OUTSIDE_CWD` | `false` | 沙箱逃生舱。请保持关闭。 |
+| `MUSEAI_PROXY` | 自动 | 上游代理。默认取 `HTTPS_PROXY`，再退回 Windows 系统代理。 |
 | `MUSEAI_MOCK` | `false` | 等同 `--mock`。 |
 | `MUSEAI_LOG_LEVEL` | `INFO` | `DEBUG`、`INFO`、`WARNING`、`ERROR`。 |
 | `MUSE_COOKIES_FILE` | muse-cli 默认 | 覆盖 cookie 文件路径。 |
 | `MUSE_CLI_CONFIG_DIR` | `~/.config/muse-cli` | 覆盖 muse-cli 配置目录。 |
+
+### 走代理
+
+如果你的网络需要代理才能访问 meta.com 的基础设施（公司代理，或本地的 VPN / Clash 客户端），适配器会
+自动识别：
+
+1. `MUSEAI_PROXY`，其次 `HTTPS_PROXY` / `ALL_PROXY`（大小写均可）；
+2. 都没有时，读 Windows 注册表里的系统代理。
+
+设 `MUSEAI_NO_PROXY=*` 可强制直连。只写 `host:port` 也行，会自动补 `http://`。
+
+这一点比听起来重要。`muse-cli` 用的 HTTP 客户端 `curl_cffi` **不会**自己读 Windows 系统代理；更要命的
+是它的 `WebSocket.connect()` **接受 `proxies=` 参数但完全忽略它**。没有上面这层处理后，症状很有误导性：
+`museai-acp login` 会成功（因为浏览器和 `Invoke-WebRequest` 都遵守系统代理），但聊天连接超时，看起来像
+服务器故障。现在适配器把代理设到 libcurl 层，那是唯一能真正作用到 WebSocket 的地方。
 
 ### 斜杠命令
 

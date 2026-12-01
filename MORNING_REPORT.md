@@ -1,4 +1,4 @@
-# 早晨报告 — `museai-acp` v0.1.2
+# 早晨报告 — `museai-acp` v0.1.3
 
 > 一夜无人值守跑完。所有能自动验证的部分**已真跑通**；唯一跳过的是需要 muse.ai 账号的真机测试 ——
 > 这台机器上没有任何凭据，按你的交代「拿不到账号测试就先别测试」，没有伪造这部分结果。
@@ -12,8 +12,8 @@
 | 代码 / 测试 / 文档 / CI-CD | **全部完成** |
 | 自动化验证（lint / 单测 / 自检 / E2E 回放） | **全绿** |
 | Codeg 真实客户端端到端（离线 `--mock`） | **4 个场景全过**，11 张截图 + 原始报文留证 |
-| 真实 muse.ai 账号联调 | **跳过**（无凭据），需要你早上跑一次 |
-| GitHub 发布 | **已推送** `ana52070/museai-acp`，CI 9 格全绿，**`v0.1.2`** 已带产物出门（0.1.0/0.1.1 各有坑，见第九节） |
+| **真实 muse.ai 账号联调** | **已跑通** —— 对话 + 工具循环全过（你提供的 cookie 生效了） |
+| GitHub 发布 | **已推送** `ana52070/museai-acp`，CI 9 格全绿，**`v0.1.3`** 已带产物出门（历次修补见第九节） |
 
 一句话：**产品是能用的，缺的只是「用真账号打一次」这一步验证。**
 
@@ -39,7 +39,7 @@
 ```bash
 uv sync --all-extras
 uv run ruff check .                            # All checks passed!
-uv run pytest -q                               # 222 passed in 61.99s
+uv run pytest -q                               # 242 passed, 1 skipped
 uv run museai-acp --selftest                   # ok: true  (10 pass / 0 fail / 1 skip)
 uv run python scripts/e2e_codeg_browser.py     # 37 passed, 0 failed, 0 skipped
 uv build                                       # wheel + sdist
@@ -50,7 +50,7 @@ uv build                                       # wheel + sdist
 注意它现在是**真校验**：一旦你登录了，这一项会真的去调 muse.ai；cookie 过期会变成 `fail`（`ok: false`），
 而不是默默 pass。
 
-### 测试分布（222 个）
+### 测试分布（242 个）
 
 | 文件 | 数量 | 覆盖 |
 | :--- | :--- | :--- |
@@ -59,6 +59,7 @@ uv build                                       # wheel + sdist
 | `tests/test_thread_pool.py` | 16 | 池子容量、租借/归还、失败删除重试、关闭清理 |
 | `tests/test_acp_e2e.py` | 24 | 真起进程走 stdio：握手、工具循环、权限、取消、关闭、斜杠命令 |
 | `tests/test_auth.py` | 52 | 登录：四种 cookie 格式解析、在线校验各错误分支、0600 落盘、CLI 三条命令 |
+| `tests/test_proxy.py` | 20 | 代理解析、curl_cffi HTTP/WebSocket 补丁、凭据脱敏 |
 | `tests/test_cli.py` | 8 | `print-codeg-config` 的形状、`--selftest` 的 JSON、stdout/stderr 分离 |
 
 ### CI / Release
@@ -202,10 +203,10 @@ Get-Clipboard | uv run museai-acp login    # 直接从剪贴板
 ### 2. 看一眼发布有没有正常出门
 
 ```powershell
-gh release view v0.1.2 --repo ana52070/museai-acp
+gh release view v0.1.3 --repo ana52070/museai-acp
 ```
 
-我已经核过了：assets 只有 `museai_acp-0.1.2-py3-none-any.whl` 和 `museai_acp-0.1.2.tar.gz` 两个，
+我已经核过了：assets 只有 `museai_acp-0.1.3-py3-none-any.whl` 和 `museai_acp-0.1.3.tar.gz` 两个，
 没有上次那个多余的 `default.gitignore`。CI 徽章是绿的就说明 9 格矩阵全过。
 
 ### 3. （可选）把这个项目挂到 PyPI
@@ -221,18 +222,54 @@ uv publish            # 需要 PyPI token
 
 ---
 
-## 八、诚实交代：还没被证明的东西
+## 八、真实账号联调结果（你给 cookie 之后补上的）
 
-按重要性排：
+你把 cookie 贴给我之后，整条链路真跑通了 —— 这是这份报告里唯一从「推测」变成「实测」的部分。
 
-1. **真实上游的对话链路**。传输层只对着 mock 跑过。登录这一环已经实测到「muse.ai 真实返回 401」，
-   说明 HTTP 链路通；但「真 cookie → 拿到 access_token 和 vm_id」以及之后的 Noise WebSocket 对话，
-   没有账号无法验证。上线前必须真跑一次。
-2. **热池的实际加速比**。池子逻辑有单测、`/status` 能看到计数器，但「~5s vs 20–40s」这个数字是
-   从两份上游实现的设计里推来的，不是我测出来的。
-3. **`cloud_muse` 模式的云端能力**（浏览、Muse Mail、Goals）。同样需要真账号。
-4. **多客户端兼容性**。只在 Codeg 上验证过；Zed 的配置片段是照 ACP 规范写的，没实跑。
-5. **`load_session` 未实现**。ACP 会话来跨适配器重启不可恢复 —— 这是有意为之，已在 README
+### 实测记录
+
+```
+登录验证      : OK — vm f2866e3b-f05e-4533-873a-e8cbcbe33f54
+--selftest    : 11 passed / 0 failed / 0 skipped   ← 第一次满分
+网关连接      : 0.9s（第一次冷连 4.2s）
+首 token      : 3.3s（第一次 6.0s）
+回复原文      : 'MUSEAI_ACP_LIVE_OK'   ← 我要求它逐字返回的标记，完全匹配
+线程清理      : 已删除
+```
+
+**完整 ACP 工具循环也跑通了**（9.8 秒）：
+
+```
+prompt  : Create a file named live.txt containing LIVE_TOOL_OK, then read it back
+tool 1  : edit_file  "Create live.txt"   → 权限弹窗 ×1 → 批准
+tool 2  : read_file  "Read live.txt"
+stopReason: end_turn
+磁盘验证: live.txt 存在，内容 'LIVE_TOOL_OK'
+```
+
+也就是说：**真账号 → 真模型 → 权限门 → 本地工具写文件 → 读回验证**，这个闭环是实测过的。
+
+### 期间发现并修掉的一个关键 bug
+
+第一次真跑时，登录成功但聊天连接**超时**。查下来是：
+
+| 事实 | 说明 |
+| :--- | :--- |
+| 系统开了代理 `127.0.0.1:7896`（verge-mihomo） | 你的网络环境需要代理才能到 meta.com |
+| `curl_cffi` 不读 Windows 系统代理 | 所以直连超时 |
+| `curl_cffi` 的 `WebSocket.connect()` **接受 `proxies=` 但静默忽略** | 我用「指向一个死代理还能跑满 20 秒超时」证明了这点 |
+| 只有 `curl_options={CurlOpt.PROXY: ...}` 能真正作用到 WebSocket | 改成这个后 0.6 秒连上 |
+
+这个 bug 的误导性很强：`login` 会成功（浏览器和 `Invoke-WebRequest` 都遵守系统代理），只有聊天超时，
+看起来像服务器故障。现在适配器会自动读 `MUSEAI_PROXY` → `HTTPS_PROXY` → Windows 注册表，并在 libcurl
+层注入，登录和聊天走同一个代理。
+
+### 仍然没验证的（比之前少了很多）
+
+1. **热池的实际加速比**。上面 0.9s/3.3s 是冷连数字；热池「~5s vs 20–40s」的对比我还没系统测过。
+2. **`cloud_muse` 模式的云端能力**（浏览、Muse Mail、Goals）—— 需要专门测一轮。
+3. **多客户端兼容性**。只在 Codeg 上验证过；Zed 的配置片段是照 ACP 规范写的，没实跑。
+4. **`load_session` 未实现**。ACP 会话来跨适配器重启不可恢复 —— 这是有意为之，已在 README
    「已知限制」里写明，不是 bug。
 
 ---
@@ -240,10 +277,10 @@ uv publish            # 需要 PyPI token
 ## 九、发布信息
 
 - 仓库：<https://github.com/ana52070/museai-acp>（public，MIT）
-- **用 v0.1.2**：<https://github.com/ana52070/museai-acp/releases/tag/v0.1.2>
+- **用 v0.1.3**：<https://github.com/ana52070/museai-acp/releases/tag/v0.1.3>
 - 构建产物（已挂在 Release 上）：
-  - `museai_acp-0.1.2-py3-none-any.whl`
-  - `museai_acp-0.1.2.tar.gz`
+  - `museai_acp-0.1.3-py3-none-any.whl`
+  - `museai_acp-0.1.3.tar.gz`
 
 ### 三个版本各自修了什么
 
@@ -251,10 +288,11 @@ uv publish            # 需要 PyPI token
 | :--- | :--- | :--- |
 | v0.1.0 | 首个公开版本 | —— |
 | v0.1.1 | 修 `print-codeg-config` 的输出形状；修 Release 混进垃圾附件 | 自查发现：生成的 `binary` 形状被 Codeg 接口 422 拒；`dist/*` 把 hatchling 的占位 `.gitignore` 一起传了 |
-| **v0.1.2** | **重写登录功能**（`login` / `whoami` / `logout`）；`--selftest` 的 `muse_login` 改为真校验；修 E2E 脚本把空 transcript 当失败 | 你问「如何登录」，我一查发现原来的 `login` 只是转调 `muse-cli auth export`，在本机直接报 "muse-cli is not on PATH"，而且那条路在 Windows 上本来就得靠 Chrome 远程调试 + agent-browser |
+| v0.1.2 | **重写登录功能**（`login` / `whoami` / `logout`）；`--selftest` 的 `muse_login` 改为真校验；修 E2E 脚本把空 transcript 当失败 | 你问「如何登录」，我一查发现原来的 `login` 只是转调 `muse-cli auth export`，在本机直接报 "muse-cli is not on PATH"，而且那条路在 Windows 上本来就得靠 Chrome 远程调试 + agent-browser |
+| **v0.1.3** | **加代理支持**；`login` 支持粘贴裸 cookie 值 | **真机联调发现的**：登录成功但聊天超时，根因是 `curl_cffi` 不读 Windows 系统代理、且它的 `WebSocket.connect()` 接受 `proxies=` 却静默忽略 |
 
-**v0.1.2 与之前版本的 ACP 服务、传输、热池、解析器、工具、安全层代码完全一致**，三次改动全部只落在
-CLI 和发布流程上。测试数：162 → 170（钉配置和发布的坑）→ **222**（52 个登录相关）。
+**这几版之间 ACP 服务、传输、热池、解析器、工具、安全层代码完全一致**，改动只落在 CLI、发布流程和新增的传输层代理支持上。
+测试数：162 → 170（钉配置和发布的坑）→ 222（52 个登录相关）→ **242**（20 个代理相关）。
 
 ### 登录这块具体是怎么重写的
 
@@ -277,6 +315,6 @@ BOM / 零宽字符都认）—— **BOM 那条是真 bug**：PowerShell 管道�
 - 代码按模块拆成 commit，Conventional Commits，无密钥。
 - ACP v1 全方法集齐活，双模式 + 三档审批 + 4 个沙箱工具 + 热池 + 斜杠命令，都有测试。
 - **登录一条命令**：`museai-acp login` 粘一个 cookie，在线校验通过才保存；`whoami` 复查，`logout` 删除。
-- **222** 个单测 + **37** 条 E2E 断言 + **11** 项自检，全绿。
+- **242** 个单测 + **37** 条 E2E 断言 + **11** 项自检，全绿。
 - Codeg 里跑通了「建文件 → 弹权限 → 跑命令 → 汇报」完整闭环，报文和截图都在仓库里。
 - 缺的只有真账号那一哆嗦 —— 命令已经给你写好了，五分钟的事。
