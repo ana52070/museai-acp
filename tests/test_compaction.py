@@ -9,8 +9,10 @@ from types import SimpleNamespace
 import pytest
 
 from museai_acp.acp_server import MuseAIAgent
+from museai_acp.compaction import clean_summary
 from museai_acp.config import load_config
 from museai_acp.mock_gateway import MockUpstream
+from museai_acp.parser import TextEvent, parse_all
 from museai_acp.thread_pool import WarmThreadPool
 from museai_acp.transport import Cancelled, ReplyChunk, SendResult, UpstreamError
 
@@ -83,6 +85,69 @@ def tool(name, **args):
 
 async def ask(agent, session, text):
     return await agent.prompt(session.session_id, [{"type": "text", "text": text}])
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("说明 `<muse_tool>` 标签\n第2节：决定\n第3节：文件\n第4节：状态\n第5节：下一步",
+     "说明 `&lt;muse_tool&gt;` 标签\n第2节：决定\n第3节：文件\n第4节：状态\n第5节：下一步"),
+    ("提及 <muse_tool> 后保留正文，再提及 </muse_tool> 后继续。",
+     "提及 &lt;muse_tool&gt; 后保留正文，再提及 &lt;/muse_tool&gt; 后继续。"),
+    ('前文<muse_tool name="read_file">{"path": "a.py"}</muse_tool>后文', "前文后文"),
+    ('字面 <muse_tool> 正文<muse_tool name="read_file">{"path":"a.py"}</muse_tool>'
+     "中间<MUSE_TOOL  name = 'list_files' > {} </MUSE_TOOL >结尾 </muse_tool>",
+     "字面 &lt;muse_tool&gt; 正文中间结尾 &lt;/muse_tool&gt;"),
+    ('前文<muse_tool name="read_file">{"path":"a.py"}\n后文',
+     '前文&lt;muse_tool name="read_file"&gt;{"path":"a.py"}\n后文'),
+    ('前文<muse_tool name="read_file">正文不是调用</muse_tool>后文',
+     '前文&lt;muse_tool name="read_file"&gt;正文不是调用&lt;/muse_tool&gt;后文'),
+    ('前文<muse_tool name="outer">{"unfinished":\n保留正文'
+     '<muse_tool name="list_files">{}</muse_tool>结尾</muse_tool>',
+     '前文&lt;muse_tool name="outer"&gt;{"unfinished":\n保留正文结尾&lt;/muse_tool&gt;'),
+])
+def test_clean_summary_preserves_prose_and_removes_only_complete_calls(text, expected):
+    cleaned = clean_summary(text)
+    assert cleaned == expected
+    assert all(isinstance(event, TextEvent) for event in parse_all(cleaned))
+
+
+@pytest.mark.parametrize("original_size, removed_size, warn", [
+    (1000, 501, True), (1000, 500, False), (999, 700, False),
+])
+def test_clean_summary_warns_on_large_tool_removal(caplog, original_size, removed_size, warn):
+    prefix = '<muse_tool name="read_file">{"path":"'
+    suffix = '"}</muse_tool>'
+    block = prefix + "x" * (removed_size - len(prefix) - len(suffix)) + suffix
+    prose = "正文" * ((original_size - removed_size) // 2)
+    prose += "尾" * (original_size - removed_size - len(prose))
+    assert len(block + prose) == original_size
+    assert clean_summary(block + prose) == prose
+    warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+    assert bool(warnings) is warn
+    if warn:
+        assert "501" in warnings[0].getMessage()
+        assert "1000" in warnings[0].getMessage()
+
+
+async def test_compaction_handoff_keeps_sections_after_literal_tool_tag(setup_agent):
+    agent, upstream, session, _ = setup_agent
+    summary = "第1节：唯一影响本地机器的方式是发出 `<muse_tool>` 文本标签。\n"
+    markers = ["第2节：决定保留协议", "第3节：已改文件 compaction.py",
+               "第4节：当前状态待验收", "第5节：下一步全量测试"]
+    summary += "\n\n".join(marker + "\n" + "交接正文必须完整保留。" * 45 for marker in markers)
+    assert 1500 <= len(summary) < 6000
+    upstream.summary = summary
+    old_thread = session.thread_id
+    await ask(agent, session, "/compact")
+    new_thread = session.thread_id
+    assert new_thread != old_thread
+    await ask(agent, session, "继续")
+    first_message = next(text for thread, text in upstream.messages if thread == new_thread)
+    handoff = first_message.split("[CONTEXT HANDOFF]", 1)[1].split("[/CONTEXT HANDOFF]", 1)[0]
+    assert "第1节：唯一影响本地机器" in handoff
+    assert "原始用户请求：" not in handoff
+    for marker in markers:
+        assert marker in handoff
+    assert "&lt;muse_tool&gt;" in handoff
 
 
 async def test_tool_result_truncated_before_upstream(setup_agent, tmp_path):

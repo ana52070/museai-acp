@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 
 from .prompts import remaining_plan
@@ -13,12 +14,36 @@ SUMMARY_LIMIT = 6000
 MIN_SUMMARY_CHARS = 200
 MAX_COMPACTIONS_PER_TURN = 3
 
+log = logging.getLogger(__name__)
+
+_SUMMARY_CALL_RE = re.compile(
+    r"""<muse_tool\s+name\s*=\s*(?:"[^"\s][^"]*"|'[^'\s][^']*')\s*>"""
+    r"\s*\{(?:(?!</?muse_tool\b).)*?</muse_tool\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+
 
 def clean_summary(text: str) -> str:
-    """丢弃摘要中意外生成的工具块，保证交接时不会重放调用。"""
-    text = re.sub(r"<muse_tool\b[^>]*>.*?(?:</muse_tool\s*>|$)", "", text,
-                  flags=re.DOTALL | re.IGNORECASE)
-    text = re.sub(r"</?muse_tool\b[^>]*>", "", text, flags=re.IGNORECASE)
+    """仅删除完整 JSON 调用；字面标签转义，保留其周围的交接正文。"""
+    original_length = len(text)
+
+    def remove_call(match: re.Match[str]) -> str:
+        block = match.group()
+        body = block[block.index(">") + 1:block.rindex("<")]
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError:
+            return block
+        return "" if isinstance(payload, dict) else block
+
+    text = _SUMMARY_CALL_RE.sub(remove_call, text)
+    removed = original_length - len(text)
+    if original_length >= 1000 and removed > original_length / 2:
+        log.warning("摘要工具块清理删除 %d/%d 字符，超过原文的 50%%", removed, original_length)
+    # 实体保留标签含义，同时避免工具解析器将字面提及识别成调用。
+    text = re.sub(r"</?muse_tool\b[^>]*>",
+                  lambda match: match.group().replace("<", "&lt;").replace(">", "&gt;"),
+                  text, flags=re.IGNORECASE)
     return truncate_middle(text.strip(), SUMMARY_LIMIT)
 
 
