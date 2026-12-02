@@ -102,6 +102,8 @@ class Session:
     tool_steps: int = 0
     tool_rounds: int = 0
     tool_executions: int = 0
+    last_failed_tool_key: tuple[str, str] | None = None
+    repeated_tool_failures: int = 0
 
     # tools the user chose "allow always" for, within this session
     trusted: set[str] = field(default_factory=set)
@@ -112,6 +114,8 @@ class Session:
         self.tool_steps = 0
         self.tool_rounds = 0
         self.tool_executions = 0
+        self.last_failed_tool_key = None
+        self.repeated_tool_failures = 0
 
 
 def _now() -> float:
@@ -735,9 +739,6 @@ class MuseAIAgent(Agent):
                              calls: list[ToolCall]) -> list[str]:
         """Run the parsed calls in order, each behind its own approval gate."""
         results: list[str] = []
-        last_failed_key: tuple[str, str] | None = None
-        repeat_count = 0
-
         for call in calls:
             result_text = await self._execute_one(session, call)
             key = (
@@ -751,15 +752,18 @@ class MuseAIAgent(Agent):
             )
 
             if result_text.startswith("[ERROR]"):
-                repeat_count = repeat_count + 1 if key == last_failed_key else 1
-                last_failed_key = key
-                if repeat_count >= 3:
+                if key == session.last_failed_tool_key:
+                    session.repeated_tool_failures += 1
+                else:
+                    session.repeated_tool_failures = 1
+                session.last_failed_tool_key = key
+                if session.repeated_tool_failures >= 3:
                     result_text += (
-                        "\n\n" + loop_breaker_note(call.name, repeat_count)
+                        "\n\n" + loop_breaker_note(call.name, session.repeated_tool_failures)
                     )
             else:
-                last_failed_key = None
-                repeat_count = 0
+                session.last_failed_tool_key = None
+                session.repeated_tool_failures = 0
 
             results.append(result_text)
             if session.cancel.is_set():

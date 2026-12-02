@@ -2012,19 +2012,6 @@ async def test_loop_breaker_resets_after_different_call(agent_setup):
 
 
 @pytest.mark.asyncio
-async def test_loop_breaker_does_not_cross_rounds(agent_setup):
-    from museai_acp.parser import ToolCall
-
-    agent, session, _, _ = agent_setup
-    call = ToolCall("read_file", {"path": "missing.txt"}, "")
-
-    r1 = await agent._execute_calls(session, [call, call])
-    r2 = await agent._execute_calls(session, [call, call])
-
-    assert all("[HARNESS NOTICE]" not in res for res in r1 + r2)
-
-
-@pytest.mark.asyncio
 async def test_loop_breaker_note_reaches_upstream(agent_setup):
     from museai_acp.prompts import loop_breaker_note
 
@@ -2040,6 +2027,25 @@ async def test_loop_breaker_note_reaches_upstream(agent_setup):
     await agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
 
     assert loop_breaker_note("read_file", 3) in upstream.sent[1]
+
+
+@pytest.mark.asyncio
+async def test_loop_breaker_tracks_failures_across_rounds_and_resets_next_turn(agent_setup):
+    agent, session, upstream, _ = agent_setup
+    missing = _tool_tag("read_file", path="missing.txt")
+    _install_scripted_upstream(
+        upstream,
+        [missing, missing, missing, "Done.", missing, "Done."],
+    )
+
+    prompt = [{"type": "text", "text": "Read a file."}]
+    await agent.prompt(session.session_id, prompt)
+    await agent.prompt(session.session_id, prompt)
+
+    assert "[HARNESS NOTICE]" not in upstream.sent[1]
+    assert "[HARNESS NOTICE]" not in upstream.sent[2]
+    assert "[HARNESS NOTICE]" in upstream.sent[3]
+    assert "[HARNESS NOTICE]" not in upstream.sent[5]
 
 
 @pytest.mark.asyncio
