@@ -517,4 +517,35 @@ stdio、Streamable HTTP 和 SSE 服务。工具以 `mcp__<服务名>__<工具名
 分别沿用 `MUSEAI_SHELL_TIMEOUT_SEC` 和 `MUSEAI_SHELL_OUTPUT_LIMIT`。
 `cloud_muse` 模式不注入 MCP 工具；ACP transport 类型暂不支持并记录警告。
 
+## 项目指令
+
+创建或恢复会话时，适配器先读取 `~/.museai-acp/AGENTS.md`，再从外层目录到当前目录依次加载
+`AGENTS.md`、`CLAUDE.md`、`MUSE.md`。向上查找最多 8 层，遇到 Git 根目录、用户主目录或文件系统根即停止。
+指令使用 UTF-8，单文件最多 16 KiB、合计最多 32 KiB，超出时标记截断；解码失败会记录警告并跳过。
+两种模式都会注入这些指令，压缩换线程后会重新注入。
+
+`/memory` 显示路径和加载字节数；`/memory reload` 重新读取，下一条消息应用新指令。
+`/status` 也显示文件列表。设置 `MUSEAI_PROJECT_INSTRUCTIONS=0` 可关闭文件加载。
+ACP 客户端可通过 `systemPrompt` 的 `append` 模式追加文本指令；适配器保留自身工具协议，拒绝 `override`。
+
+## @文件上下文
+
+支持 ACP `resource` 嵌入文本及 `resource_link` 文件引用。嵌入文本以 `<attached_file>` 包裹，
+单项最多 64 KiB；工作区内不超过 32 KiB 的 UTF-8 文本文件引用直接内联，包括 Windows `file:///D:/...` 路径。
+工作区边界沿用 `MUSEAI_ALLOW_OUTSIDE_CWD` 配置。附件文本每次合计最多 160 KiB，超过预算的附件保留引用，
+可通过 `read_file` 继续查看。二进制资源显示 URI、类型和字节数，图片与音频显示不支持的占位说明。
+
+## 会话恢复
+
+默认启用 ACP `session/load` 与 `session/list`，客户端可用其恢复入口重新打开会话。
+`/sessions` 列出当前目录最近 10 个会话；协议列表按更新时间倒序、每页 50 个，可按工作目录筛选。
+关闭会话后仍保留本地记录。恢复时先向客户端回放用户消息、助手可见文本和计划，再在新上游线程上继续；
+下一条消息包含完整系统提示词、重新加载的项目指令、摘要和最近对话。
+
+默认目录为 Windows `%LOCALAPPDATA%\museai-acp\sessions`；其他平台为
+`${XDG_STATE_HOME:-~/.local/state}/museai-acp/sessions`。使用 `MUSEAI_STATE_DIR` 自定义目录。
+每个会话以 JSON 原子写入，保留最近 60 条消息、每条最多 8 KiB，并清理超过 30 天或超出 200 个的旧会话。
+文件包含用户可见对话和任务状态，请按项目数据管理该目录。
+`MUSEAI_PERSIST_SESSIONS=0` 关闭写入及 load/list 能力声明，使客户端准确识别当前可用功能。
+
 English docs: [README.md](README.md)

@@ -48,6 +48,16 @@ def handoff_message(summary: str, plan: list) -> str:
     )
 
 
+def restored_summary(summary: str, transcript: list, first_request: str,
+                     latest_request: str, plan: list, touched_files: set[str],
+                     recent_calls: list[str]) -> str:
+    """恢复时共用压缩回退逻辑，并补充最近可见对话。"""
+    base = summary or fallback_summary(first_request, latest_request, plan,
+                                       touched_files, recent_calls)
+    tail = "\n".join(f"{entry['role']}: {entry['text']}" for entry in transcript)
+    return truncate_middle(base, 6000) + "\n\nRecent conversation:\n" + truncate_middle(tail, 6000)
+
+
 def truncate_tool_result(text: str, limit: int) -> str:
     """在发送上游前裁剪单条工具结果，保留获取更多内容的说明。"""
     if len(text) <= limit:

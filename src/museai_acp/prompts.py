@@ -261,10 +261,13 @@ def budget_wrapup_message(remaining_rounds: int, remaining_steps: int) -> str:
 
 
 def build_system_prompt(mode: str, approval_mode: str, cwd: str,
-                        platform_hint: str = "", mcp_tools=None) -> str:
+                        platform_hint: str = "", mcp_tools=None,
+                        project_instructions: str = "") -> str:
     """Compose the system prompt for a session."""
     if mode == "cloud_muse":
-        return CLOUD_MUSE_PROMPT
+        return CLOUD_MUSE_PROMPT + (
+            "\n\n## Project instructions\n\n" + project_instructions if project_instructions else ""
+        )
 
     local_prompt = LOCAL_CODING_PROMPT
     if mcp_tools:
@@ -281,6 +284,8 @@ def build_system_prompt(mode: str, approval_mode: str, cwd: str,
     note = APPROVAL_NOTES.get(approval_mode)
     if note:
         parts.append(f"\n## Approval\n\n{note}\n")
+    if project_instructions:
+        parts.append("\n## Project instructions\n\n" + project_instructions)
     return "".join(parts)
 
 

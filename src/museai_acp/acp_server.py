@@ -25,6 +25,7 @@ import re
 import threading
 import uuid
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 import acp
 from acp import RequestError
@@ -38,11 +39,20 @@ from .compaction import (
     clean_summary,
     fallback_summary,
     handoff_message,
+    restored_summary,
     truncate_tool_result,
 )
 from .config import Config
 from .mcp_hub import McpHub
 from .parser import TextEvent, ToolCall, ToolCallParser, ToolParseError, parse_all
+from .project_context import (
+    Instruction,
+    bounded_text,
+    client_instructions,
+    collect_instructions,
+    flatten_prompt,
+    render_instructions,
+)
 from .prompts import (
     APPROVAL_ASK_DESCRIPTION,
     APPROVAL_AUTO_DESCRIPTION,
@@ -68,6 +78,7 @@ from .security import (
     resolve_in_workspace,
     should_auto_approve,
 )
+from .session_store import SessionStore, trim_transcript
 from .thread_pool import WarmThreadPool
 from .tools import TOOL_NAMES, ToolResult, dispatch_tool
 from .transport import AuthRequired, Cancelled, ReplyChunk, Upstream, UpstreamError
@@ -81,6 +92,8 @@ MODES = (MODE_LOCAL, MODE_CLOUD)
 CONFIG_APPROVAL = "approval_mode"
 
 SLASH_COMMANDS = [
+    ("memory", "列出项目指令；/memory reload 重新加载"),
+    ("sessions", "列出当前目录最近保存的会话"),
     ("mode", "Switch mode: /mode local_coding | cloud_muse"),
     ("status", "Show mode, approval policy, warm pool and login state"),
     ("compact", "立即压缩上下文，保留交接摘要并切换新线程"),
@@ -120,6 +133,13 @@ class Session:
     latest_user_request: str = ""
     touched_files: set[str] = field(default_factory=set)
     recent_calls: list[str] = field(default_factory=list)
+    instructions: list[Instruction] = field(default_factory=list)
+    client_instructions: str = ""
+    transcript: list[dict] = field(default_factory=list)
+    turn_visible: str = ""
+    summary: str = ""
+    updated_at: float = 0.0
+    title: str = ""
 
     plan: list[dict[str, str]] = field(default_factory=list)
     task_done_attempts: int = 0
@@ -148,6 +168,7 @@ class Session:
         self.turn_compactions = 0
         self.last_failed_tool_key = None
         self.repeated_tool_failures = 0
+        self.turn_visible = ""
 
 
 def _now() -> float:
@@ -174,6 +195,8 @@ class MuseAIAgent(Agent):
         self._owned_threads: set[str] = set()
         self._closed = False
         self._background: set[asyncio.Task] = set()
+        self._store = SessionStore(config.state_dir, enabled=config.persist_sessions)
+        self._store.prune()
 
     # -- plumbing -----------------------------------------------------------
 
@@ -201,6 +224,9 @@ class MuseAIAgent(Agent):
     async def _chunk(self, session_id: str, text: str) -> None:
         if not text:
             return
+        session = self._sessions.get(session_id)
+        if session is not None and session.busy:
+            session.turn_visible = bounded_text(session.turn_visible + text, 8192)
         await self._update(
             session_id,
             acp.schema.AgentMessageChunk(
@@ -268,13 +294,15 @@ class MuseAIAgent(Agent):
         return acp.InitializeResponse(
             protocol_version=acp.PROTOCOL_VERSION,
             agent_capabilities=acp.schema.AgentCapabilities(
-                load_session=False,
+                load_session=self._store.enabled,
                 mcp_capabilities=acp.schema.McpCapabilities(http=True, sse=True),
                 session_capabilities=acp.schema.SessionCapabilities(
-                    close=acp.schema.SessionCloseCapabilities()
+                    close=acp.schema.SessionCloseCapabilities(),
+                    list=acp.schema.SessionListCapabilities() if self._store.enabled else None,
+                    system_prompt=acp.schema.SessionSystemPromptCapabilities(),
                 ),
                 prompt_capabilities=acp.schema.PromptCapabilities(
-                    image=False, audio=False, embedded_context=False
+                    image=False, audio=False, embedded_context=True
                 ),
             ),
             agent_info=acp.schema.Implementation(
@@ -310,7 +338,7 @@ class MuseAIAgent(Agent):
 
     # -- session lifecycle --------------------------------------------------
 
-    async def new_session(self, cwd: str, mcp_servers=None, **kwargs) -> acp.NewSessionResponse:
+    def _validate_cwd(self, cwd: str) -> str:
         if not cwd:
             raise RequestError.invalid_params({"detail": "cwd is required"})
 
@@ -323,6 +351,18 @@ class MuseAIAgent(Agent):
             raise RequestError.invalid_params(
                 {"detail": f"cwd is not a directory: {resolved_cwd}"}
             )
+        return resolved_cwd
+
+    def _client_instructions(self, prompt) -> str:
+        try:
+            return client_instructions(prompt)
+        except ValueError as exc:
+            raise RequestError.invalid_params({"detail": str(exc)}) from exc
+
+    async def new_session(self, cwd: str, mcp_servers=None,
+                          system_prompt=None, **kwargs) -> acp.NewSessionResponse:
+        resolved_cwd = self._validate_cwd(cwd)
+        client_text = self._client_instructions(system_prompt)
 
         mode = self._config.default_mode if self._config.default_mode in MODES else MODE_LOCAL
         approval = ApprovalMode.parse(self._config.default_approval_mode)
@@ -338,23 +378,37 @@ class MuseAIAgent(Agent):
             approval=approval,
             created_at=_now(),
             warm=warm,
+            client_instructions=client_text,
         )
+        await self._open_session(session, mcp_servers)
+        self._save_session(session)
+        return acp.NewSessionResponse(
+            session_id=session_id,
+            modes=self._mode_state(mode),
+            config_options=self._config_options(approval),
+        )
+
+    async def _open_session(self, session: Session, mcp_servers) -> None:
+        session_id = session.session_id
+        session.instructions = collect_instructions(
+            session.cwd, enabled=self._config.project_instructions)
         session.mcp_hub = McpHub(
-            cwd=resolved_cwd,
+            cwd=session.cwd,
             connect_timeout=self._config.mcp_connect_timeout_sec,
             output_limit=self._config.shell_output_limit,
         )
-        self._owned_threads.add(thread_id)
+        self._owned_threads.add(session.thread_id)
         try:
             await session.mcp_hub.connect(mcp_servers or [])
-        except asyncio.CancelledError:
+        except BaseException:
             await session.mcp_hub.aclose()
             await self._cleanup_thread(session)
             raise
         self._sessions[session_id] = session
         log.info(
             "session/new id=%s mode=%s approval=%s cwd=%s thread=%s warm=%s",
-            session_id, mode, approval.value, resolved_cwd, thread_id, warm,
+            session_id, session.mode, session.approval.value, session.cwd,
+            session.thread_id, session.warm,
         )
 
         # Push slash commands so the client can show them.
@@ -371,11 +425,107 @@ class MuseAIAgent(Agent):
             name="commands-update",
         )
 
-        return acp.NewSessionResponse(
-            session_id=session_id,
-            modes=self._mode_state(mode),
-            config_options=self._config_options(approval),
+    def _save_session(self, session: Session) -> None:
+        session.updated_at = _now()
+        self._store.save({
+            "session_id": session.session_id, "cwd": session.cwd,
+            "title": session.title, "created_at": session.created_at,
+            "updated_at": session.updated_at, "mode": session.mode,
+            "approval": session.approval.value, "plan": session.plan,
+            "touched_files": sorted(session.touched_files),
+            "first_user_request": session.first_user_request,
+            "latest_user_request": session.latest_user_request,
+            "recent_calls": session.recent_calls, "summary": session.summary,
+            "client_instructions": session.client_instructions,
+            "transcript": session.transcript,
+        })
+
+    async def list_sessions(self, cwd: str | None = None, cursor: str | None = None,
+                            **kwargs):
+        if not self._store.enabled:
+            raise RequestError.invalid_params({"detail": "session persistence is disabled"})
+        try:
+            offset = int(cursor) if cursor is not None else 0
+            if offset < 0:
+                raise ValueError()
+        except (ValueError, TypeError) as exc:
+            raise RequestError.invalid_params({"detail": "invalid session cursor"}) from exc
+        records = self._store.list(cwd)
+        return acp.schema.ListSessionsResponse(
+            sessions=[acp.schema.SessionInfo(
+                session_id=r["session_id"], cwd=r["cwd"], title=r.get("title") or None,
+                updated_at=datetime.fromtimestamp(r["updated_at"], UTC).isoformat(),
+            ) for r in records[offset:offset + 50]],
+            next_cursor=str(offset + 50) if offset + 50 < len(records) else None,
         )
+
+    async def load_session(self, cwd: str, session_id: str, mcp_servers=None,
+                           system_prompt=None, **kwargs):
+        if not self._store.enabled:
+            raise RequestError.invalid_params({"detail": "session persistence is disabled"})
+        resolved_cwd = self._validate_cwd(cwd)
+        client_text = self._client_instructions(system_prompt)
+        session = self._sessions.get(session_id)
+        if session is not None and session.busy:
+            raise RequestError.invalid_params({"detail": "session is busy"})
+        if session is None:
+            record = self._store.load(session_id)
+            if record is None:
+                raise RequestError.invalid_params({"detail": f"unknown session {session_id}"})
+            if os.path.normcase(record["cwd"]) != os.path.normcase(resolved_cwd):
+                log.warning("session %s cwd changed: %s -> %s", session_id,
+                            record["cwd"], resolved_cwd)
+            thread_id, warm = await self._acquire_thread()
+            session = Session(
+                session_id=session_id, cwd=resolved_cwd, thread_id=thread_id, warm=warm,
+                mode=record.get("mode") if record.get("mode") in MODES else MODE_LOCAL,
+                approval=ApprovalMode.parse(record.get("approval", "ask")),
+                created_at=record["created_at"], updated_at=record["updated_at"],
+                title=record.get("title", ""), plan=record.get("plan", []),
+                touched_files=set(record.get("touched_files", [])),
+                first_user_request=record.get("first_user_request", ""),
+                latest_user_request=record.get("latest_user_request", ""),
+                recent_calls=record.get("recent_calls", []), summary=record.get("summary", ""),
+                transcript=record.get("transcript", []),
+                client_instructions=client_text if system_prompt is not None
+                else record.get("client_instructions", ""),
+            )
+            session.context_handoff = handoff_message(restored_summary(
+                session.summary, session.transcript, session.first_user_request,
+                session.latest_user_request, session.plan, session.touched_files,
+                session.recent_calls), session.plan)
+            await self._open_session(session, mcp_servers)
+        else:
+            if os.path.normcase(session.cwd) != os.path.normcase(resolved_cwd):
+                log.warning("session %s cwd changed: %s -> %s", session_id,
+                            session.cwd, resolved_cwd)
+                if session.mcp_hub is not None:
+                    await session.mcp_hub.aclose()
+                session.cwd = resolved_cwd
+                await self._open_session(session, mcp_servers)
+            if system_prompt is not None:
+                session.client_instructions = client_text
+            session.instructions = collect_instructions(
+                session.cwd, enabled=self._config.project_instructions)
+            session.applied_mode = None
+        # 回放直接使用 update，避免重复加入 transcript。
+        for entry in session.transcript:
+            chunk = (acp.schema.UserMessageChunk if entry["role"] == "user"
+                     else acp.schema.AgentMessageChunk)
+            await self._update(session_id, chunk(content=acp.schema.TextContentBlock(
+                type="text", text=entry["text"])))
+        if session.plan:
+            await self._update(session_id, self._plan_update(session))
+        self._save_session(session)
+        return acp.schema.LoadSessionResponse(
+            modes=self._mode_state(session.mode), config_options=self._config_options(session.approval))
+
+    def _plan_update(self, session: Session):
+        return acp.schema.AgentPlanUpdate(entries=[
+            acp.schema.PlanEntry(content=item["text"], priority="medium",
+                                 status="completed" if item["status"] == "done" else item["status"])
+            for item in session.plan
+        ])
 
     async def _acquire_thread(self) -> tuple[str, bool]:
         """Take a warm thread when available, else create one now."""
@@ -405,6 +555,7 @@ class MuseAIAgent(Agent):
             return
 
         session.cancel.set()
+        self._save_session(session)
         if session.mcp_hub is not None:
             await session.mcp_hub.aclose()
         log.info("session/close id=%s thread=%s", session_id, session.thread_id)
@@ -444,6 +595,7 @@ class MuseAIAgent(Agent):
                 {"detail": f"unknown mode {mode_id!r}; expected one of {list(MODES)}"}
             )
         session.mode = mode_id
+        self._save_session(session)
         log.info("session/set_mode id=%s mode=%s", session_id, mode_id)
         await self._update(
             session_id, acp.schema.CurrentModeUpdate(current_mode_id=mode_id)
@@ -463,6 +615,7 @@ class MuseAIAgent(Agent):
         if normalized not in {"ask", "read_only", "auto"}:
             raise RequestError.invalid_params({"detail": f"invalid approval_mode: {value!r}"})
         session.approval = ApprovalMode.parse(normalized)
+        self._save_session(session)
         log.info(
             "session/set_config_option id=%s approval=%s", session_id, session.approval.value
         )
@@ -479,7 +632,7 @@ class MuseAIAgent(Agent):
         if session is None:
             raise RequestError.invalid_params({"detail": f"unknown session {session_id}"})
 
-        text = _flatten_prompt(prompt)
+        text = _flatten_prompt(prompt, session, allow_outside_cwd=self._config.allow_outside_cwd)
         if not text.strip():
             return acp.PromptResponse(stop_reason="end_turn")
 
@@ -491,6 +644,7 @@ class MuseAIAgent(Agent):
         session.reset_turn()
         session.busy = True
         cancel = session.cancel
+        session.transcript.append({"role": "user", "text": bounded_text(text, 8192)})
 
         try:
             slash = await self._maybe_slash(session, text)
@@ -499,6 +653,7 @@ class MuseAIAgent(Agent):
 
             if not session.first_user_request:
                 session.first_user_request = text
+                session.title = text[:80]
             session.latest_user_request = text
             if session.mode == MODE_CLOUD:
                 await self._run_cloud_turn(session, text, cancel)
@@ -531,7 +686,11 @@ class MuseAIAgent(Agent):
             return acp.PromptResponse(stop_reason="end_turn")
 
         finally:
+            if session.turn_visible:
+                session.transcript.append({"role": "assistant", "text": session.turn_visible})
+            session.transcript = trim_transcript(session.transcript)
             session.busy = False
+            self._save_session(session)
 
     # -- turn implementations ----------------------------------------------
 
@@ -600,6 +759,8 @@ class MuseAIAgent(Agent):
             )
         await self._replace_thread(session)
         session.context_handoff = handoff_message(summary, session.plan)
+        session.summary = summary
+        self._save_session(session)
         session.compactions += 1
         session.turn_compactions += 1
         if session.cancel.is_set():
@@ -915,6 +1076,8 @@ class MuseAIAgent(Agent):
                 session.mode, session.approval.value, session.cwd,
                 platform_hint=platform_hint,
                 mcp_tools=session.mcp_hub.tools if session.mcp_hub else None,
+                project_instructions=render_instructions(session.instructions,
+                                                         session.client_instructions),
             )
         elif (session.mode != session.applied_mode
               or session.approval != session.applied_approval):
@@ -1190,11 +1353,8 @@ class MuseAIAgent(Agent):
                 return '[ERROR] Expected {"items":[{"text":"step","status":"pending|in_progress|done"}]}'
             session.plan = [{"text": item["text"], "status": item["status"]} for item in items]
             session.tool_executions += 1
-            await self._update(session.session_id, acp.schema.AgentPlanUpdate(entries=[
-                acp.schema.PlanEntry(content=item["text"], priority="medium",
-                                     status="completed" if item["status"] == "done" else item["status"])
-                for item in session.plan
-            ]))
+            self._save_session(session)
+            await self._update(session.session_id, self._plan_update(session))
             return f"[OK] Plan updated; {len(remaining_plan(session.plan))} item(s) remaining."
         if (not isinstance(args.get("summary"), str) or type(args.get("verified")) is not bool
                 or not isinstance(args.get("remaining"), list)
@@ -1337,6 +1497,33 @@ class MuseAIAgent(Agent):
             await self._chunk(session.session_id, await self._status_text(session))
             return True
 
+        if command == "memory":
+            if argument == "reload":
+                session.instructions = collect_instructions(
+                    session.cwd, enabled=self._config.project_instructions)
+                session.applied_mode = None
+            lines = ["项目指令（下一条消息应用重新加载的内容）：" if argument == "reload"
+                     else "已加载项目指令："]
+            lines.extend(f"- {item.path}: {item.size} bytes" for item in session.instructions)
+            if session.client_instructions:
+                lines.append(f"- Client-provided instructions: "
+                             f"{len(session.client_instructions.encode('utf-8'))} bytes")
+            if len(lines) == 1:
+                lines.append("无已加载指令。")
+            await self._chunk(session.session_id, "\n".join(lines))
+            return True
+
+        if command == "sessions":
+            records = self._store.list(session.cwd)[:10]
+            lines = ["当前目录最近保存的会话："]
+            lines.extend(f"- {r['session_id']} | {r.get('title', '')} | "
+                         f"{datetime.fromtimestamp(r['updated_at'], UTC).isoformat()}"
+                         for r in records)
+            if not records:
+                lines.append("无已保存会话。")
+            await self._chunk(session.session_id, "\n".join(lines))
+            return True
+
         if command == "compact":
             await self._compact(session, "manual")
             return True
@@ -1350,6 +1537,7 @@ class MuseAIAgent(Agent):
             session.recent_calls.clear()
             session.first_user_request = ""
             session.latest_user_request = ""
+            session.summary = ""
             if session.cancel.is_set():
                 raise Cancelled()
             await self._update(session.session_id, acp.schema.AgentPlanUpdate(entries=[]))
@@ -1411,6 +1599,7 @@ class MuseAIAgent(Agent):
             f"- approval: `{session.approval.value}`",
             f"- thread context: {context_usage}",
             f"- compactions: {session.compactions}",
+            "- project instructions: " + (", ".join(i.path for i in session.instructions) or "none"),
             f"- limits: rounds={self._config.max_tool_rounds}, "
             f"steps={self._config.max_tool_steps}, "
             f"shell_timeout={self._config.shell_timeout_sec}s",
@@ -1441,6 +1630,7 @@ class MuseAIAgent(Agent):
 
         for session in list(self._sessions.values()):
             session.cancel.set()
+            self._save_session(session)
             self._owned_threads.add(session.thread_id)
         await asyncio.gather(*(
             session.mcp_hub.aclose() for session in self._sessions.values()
@@ -1600,25 +1790,9 @@ def _should_auto_nudge(reply: str) -> bool:
     )
 
 
-def _flatten_prompt(prompt: list) -> str:
-    """Join the text blocks of an ACP prompt into one string."""
-    if isinstance(prompt, str):
-        return prompt
-    chunks: list[str] = []
-    for block in prompt or []:
-        block_type = getattr(block, "type", None)
-        if block_type is None and isinstance(block, dict):
-            block_type = block.get("type")
-        if block_type == "text":
-            text = getattr(block, "text", None)
-            if text is None and isinstance(block, dict):
-                text = block.get("text")
-            if text:
-                chunks.append(str(text))
-        else:
-            # Non-text blocks are not supported in this adapter's prompt path.
-            log.debug("ignoring unsupported prompt block type %s", block_type)
-    return "\n\n".join(chunks)
+def _flatten_prompt(prompt: list, session: Session | None = None, *,
+                    allow_outside_cwd: bool = False) -> str:
+    return flatten_prompt(prompt, session, allow_outside_cwd=allow_outside_cwd)
 
 
 def _describe_call(call: ToolCall) -> tuple[str, str]:

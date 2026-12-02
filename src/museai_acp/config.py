@@ -14,6 +14,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .session_store import default_state_dir
+
 # --- defaults ---------------------------------------------------------------
 
 DEFAULT_WARM_POOL_SIZE = 1
@@ -114,6 +116,9 @@ class Config:
     mock: bool = False
     log_level: str = "INFO"
     allow_outside_cwd: bool = False
+    project_instructions: bool = True
+    persist_sessions: bool = True
+    state_dir: Path = field(default_factory=default_state_dir)
     extra: dict[str, str] = field(default_factory=dict)
 
     def credential_state(self) -> str:
@@ -198,4 +203,7 @@ def load_config() -> Config:
         mock=_env_bool("MUSEAI_MOCK", False),
         log_level=(_env_str("MUSEAI_LOG_LEVEL", "INFO") or "INFO").upper(),
         allow_outside_cwd=_env_bool("MUSEAI_ALLOW_OUTSIDE_CWD", False),
+        project_instructions=_env_bool("MUSEAI_PROJECT_INSTRUCTIONS", True),
+        persist_sessions=_env_bool("MUSEAI_PERSIST_SESSIONS", True),
+        state_dir=Path(_env_str("MUSEAI_STATE_DIR") or default_state_dir()).expanduser(),
     )

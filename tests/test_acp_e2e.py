@@ -66,7 +66,9 @@ def test_initialize_negotiates_v1(client_factory):
     assert result["protocolVersion"] == 1
     assert result["agentInfo"]["name"] == "museai-acp"
     assert result["agentInfo"]["version"]
-    assert result["agentCapabilities"]["loadSession"] is False
+    assert result["agentCapabilities"]["loadSession"] is True
+    assert "list" in result["agentCapabilities"]["sessionCapabilities"]
+    assert result["agentCapabilities"]["promptCapabilities"]["embeddedContext"] is True
     assert "close" in result["agentCapabilities"]["sessionCapabilities"]
 
 
