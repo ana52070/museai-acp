@@ -31,6 +31,15 @@ from acp import RequestError
 from acp.interfaces import Agent, Client
 
 from . import __version__
+from .compaction import (
+    HISTORY_LIMIT,
+    MAX_COMPACTIONS_PER_TURN,
+    MIN_SUMMARY_CHARS,
+    clean_summary,
+    fallback_summary,
+    handoff_message,
+    truncate_tool_result,
+)
 from .config import Config
 from .mcp_hub import McpHub
 from .parser import TextEvent, ToolCall, ToolCallParser, ToolParseError, parse_all
@@ -45,6 +54,7 @@ from .prompts import (
     build_mode_transition_prompt,
     build_system_prompt,
     continuation_message,
+    handoff_summary_request,
     loop_breaker_note,
     progress_notice,
     remaining_plan,
@@ -73,6 +83,8 @@ CONFIG_APPROVAL = "approval_mode"
 SLASH_COMMANDS = [
     ("mode", "Switch mode: /mode local_coding | cloud_muse"),
     ("status", "Show mode, approval policy, warm pool and login state"),
+    ("compact", "立即压缩上下文，保留交接摘要并切换新线程"),
+    ("clear", "清空上下文与计划并切换新线程"),
     ("clear-pool", "Delete warm threads and rebuild the pool"),
     ("help", "List available slash commands"),
 ]
@@ -100,6 +112,14 @@ class Session:
 
     # upstream conversation history: roles are "user" / "assistant"
     history: list[dict] = field(default_factory=list)
+    thread_chars: int = 0
+    compactions: int = 0
+    turn_compactions: int = 0
+    context_handoff: str = ""
+    first_user_request: str = ""
+    latest_user_request: str = ""
+    touched_files: set[str] = field(default_factory=set)
+    recent_calls: list[str] = field(default_factory=list)
 
     plan: list[dict[str, str]] = field(default_factory=list)
     task_done_attempts: int = 0
@@ -125,6 +145,7 @@ class Session:
         self.tool_steps = 0
         self.tool_rounds = 0
         self.tool_executions = 0
+        self.turn_compactions = 0
         self.last_failed_tool_key = None
         self.repeated_tool_failures = 0
 
@@ -390,19 +411,20 @@ class MuseAIAgent(Agent):
 
         # Delete the scratch thread in the background: the client should not
         # wait on an upstream round trip just to close a session.
-        self._spawn(self._cleanup_thread(session), name=f"cleanup-{session_id}")
+        self._spawn(self._cleanup_thread(session.thread_id), name=f"cleanup-{session_id}")
         return
 
-    async def _cleanup_thread(self, session: Session) -> None:
+    async def _cleanup_thread(self, session: Session | str) -> None:
+        thread_id = session.thread_id if isinstance(session, Session) else session
         try:
             if self._pool is not None:
-                deleted = await self._pool.release(session.thread_id, delete=True)
+                deleted = await self._pool.release(thread_id, delete=True)
             else:
-                deleted = await self._upstream.close_thread(session.thread_id)
+                deleted = await self._upstream.close_thread(thread_id)
             if deleted:
-                self._owned_threads.discard(session.thread_id)
+                self._owned_threads.discard(thread_id)
         except Exception as exc:  # noqa: BLE001
-            log.warning("thread cleanup failed for %s: %s", session.thread_id, exc)
+            log.warning("thread cleanup failed for %s: %s", thread_id, exc)
 
     async def cancel(self, session_id: str, **kwargs) -> None:
         session = self._sessions.get(session_id)
@@ -475,6 +497,9 @@ class MuseAIAgent(Agent):
             if slash is not None:
                 return acp.PromptResponse(stop_reason="end_turn")
 
+            if not session.first_user_request:
+                session.first_user_request = text
+            session.latest_user_request = text
             if session.mode == MODE_CLOUD:
                 await self._run_cloud_turn(session, text, cancel)
             else:
@@ -510,6 +535,91 @@ class MuseAIAgent(Agent):
 
     # -- turn implementations ----------------------------------------------
 
+    async def _replace_thread(self, session: Session) -> None:
+        """轮换具有明确所有权的线程；获取期间取消时仍接收并保留新线程。"""
+        if session.cancel.is_set():
+            raise Cancelled()
+        acquisition = asyncio.create_task(self._acquire_thread())
+        while True:
+            try:
+                thread_id, warm = await asyncio.shield(acquisition)
+                break
+            except asyncio.CancelledError:
+                session.cancel.set()
+                if acquisition.cancelled():
+                    raise Cancelled() from None
+        old_thread = session.thread_id
+        self._owned_threads.add(thread_id)
+        session.thread_id = thread_id
+        session.warm = warm
+        session.thread_chars = 0
+        session.applied_mode = None
+        session.applied_approval = None
+        session.sent_local_prompt = False
+        self._spawn(self._cleanup_thread(old_thread), name=f"cleanup-{old_thread}")
+        # close_session 或 aclose 可能在获取新线程期间已移除会话。
+        if self._closed or session.session_id not in self._sessions:
+            self._spawn(self._cleanup_thread(thread_id), name=f"cleanup-{thread_id}")
+
+    async def _compact(self, session: Session, reason: str) -> None:
+        """隐藏摘要请求，轮换线程，并将交接暂存到下一条真实消息。"""
+        if session.cancel.is_set():
+            raise Cancelled()
+        before = session.thread_chars
+        request = session.context_handoff + handoff_summary_request()
+        received = 0
+
+        def on_summary_chunk(chunk: ReplyChunk) -> None:
+            nonlocal received
+            received += len(chunk.text)
+            session.thread_chars += len(chunk.text)
+
+        session.thread_chars += len(request)
+        try:
+            result = await asyncio.wait_for(
+                self._upstream.send(session.thread_id, request,
+                                    on_chunk=on_summary_chunk, cancel=session.cancel),
+                timeout=self._config.reply_poll_timeout_sec,
+            )
+            session.thread_chars += max(0, len(result.text) - received)
+            summary = clean_summary(result.text)
+        except (Cancelled, asyncio.CancelledError):
+            raise
+        except Exception as exc:
+            if session.cancel.is_set():
+                raise Cancelled() from exc
+            log.warning("handoff summary failed (%s): %s", reason, exc)
+            summary = ""
+        if session.cancel.is_set():
+            raise Cancelled()
+        if len(summary) < MIN_SUMMARY_CHARS:
+            summary = fallback_summary(
+                session.first_user_request, session.latest_user_request,
+                session.plan, session.touched_files, session.recent_calls,
+                session.context_handoff,
+            )
+        await self._replace_thread(session)
+        session.context_handoff = handoff_message(summary, session.plan)
+        session.compactions += 1
+        session.turn_compactions += 1
+        if session.cancel.is_set():
+            raise Cancelled()
+        await self._chunk(
+            session.session_id,
+            f"\n\n_(Context compacted: ~{before} chars → {len(summary)}-char summary; "
+            "continuing on a fresh thread.)_\n",
+        )
+
+    async def _maybe_compact(self, session: Session, pending: str) -> None:
+        threshold = self._config.compact_threshold_chars
+        if not threshold or session.thread_chars + len(pending) <= threshold:
+            return
+        if session.turn_compactions >= MAX_COMPACTIONS_PER_TURN:
+            log.warning("per-turn compaction limit reached for %s; continuing", session.session_id)
+            return
+        # 每个安全点只检查一次，新线程上的大消息不重复触发轮换。
+        await self._compact(session, "automatic")
+
     async def _run_cloud_turn(self, session: Session, text: str,
                               cancel: asyncio.Event) -> None:
         """Pass the turn straight through to the muse.ai cloud agent.
@@ -519,6 +629,7 @@ class MuseAIAgent(Agent):
         including any ``<muse_tool>`` it might emit (reported below as an error
         rather than silently executed).
         """
+        await self._maybe_compact(session, text)
         reply, _calls, _plain = await self._send_upstream(
             session, text, cancel, parse_tools=False
         )
@@ -564,6 +675,7 @@ class MuseAIAgent(Agent):
             if cancel.is_set():
                 raise Cancelled()
 
+            await self._maybe_compact(session, pending)
             reply, calls, plain_text = await self._send_upstream(
                 session, pending, cancel, parse_tools=True
             )
@@ -689,7 +801,10 @@ class MuseAIAgent(Agent):
                     budget_wrapup_message(remaining_rounds, remaining_steps)
                 )
 
-            pending = tool_result_message(results)
+            pending = tool_result_message([
+                truncate_tool_result(result, self._config.max_tool_result_chars)
+                for result in results
+            ])
             checkpoint = bool(self._config.checkpoint_rounds and
                               session.tool_rounds % self._config.checkpoint_rounds == 0)
             refresh = bool(self._config.protocol_refresh_rounds and
@@ -718,6 +833,7 @@ class MuseAIAgent(Agent):
         calls: list[ToolCall] = []
         plain: list[str] = []
         streamed_any = False
+        received_chars = 0
         chunk_queue: asyncio.Queue[str | None] = asyncio.Queue()
 
         async def _drain_chunks() -> None:
@@ -742,17 +858,24 @@ class MuseAIAgent(Agent):
                     ))
 
         def on_chunk(chunk: ReplyChunk) -> None:
-            nonlocal streamed_any
+            nonlocal streamed_any, received_chars
             if not chunk.text:
                 return
             streamed_any = True
+            received_chars += len(chunk.text)
+            session.thread_chars += len(chunk.text)
             if parser is None:
                 chunk_queue.put_nowait(chunk.text)
             else:
                 emit_events(parser.feed(chunk.text))
 
         try:
+            if cancel.is_set():
+                raise Cancelled()
+            text = session.context_handoff + text
             prompt_text = self._with_system_context(session, text)
+            session.context_handoff = ""
+            session.thread_chars += len(prompt_text)
             try:
                 result = await self._upstream.send(
                     session.thread_id, prompt_text, on_chunk=on_chunk, cancel=cancel
@@ -761,6 +884,7 @@ class MuseAIAgent(Agent):
                 if cancel.is_set():
                     raise Cancelled() from exc
                 raise
+            session.thread_chars += max(0, len(result.text) - received_chars)
             if parser is not None:
                 emit_events(parser.flush())
                 if getattr(result, "rewritten", False):
@@ -780,6 +904,7 @@ class MuseAIAgent(Agent):
 
         session.history.append({"role": "user", "content": text})
         session.history.append({"role": "assistant", "content": result.text})
+        del session.history[:-HISTORY_LIMIT]
         return result.text, calls, "".join(plain)
 
     def _with_system_context(self, session: Session, text: str) -> str:
@@ -811,6 +936,10 @@ class MuseAIAgent(Agent):
         """Run the parsed calls in order, each behind its own approval gate."""
         results: list[str] = []
         for call in calls:
+            session.recent_calls.append(
+                f"{call.name}: " + json.dumps(call.arguments, ensure_ascii=False)[:400]
+            )
+            del session.recent_calls[:-8]
             result_text = await self._execute_one(session, call)
             key = (
                 call.name,
@@ -993,6 +1122,8 @@ class MuseAIAgent(Agent):
                     ),
                 )
             session.tool_executions += 1
+            if call.name == "edit_file" and result.ok:
+                session.touched_files.add(str(call.arguments.get("path", "?")))
         except Cancelled:
             cancel.set()
             result = ToolResult(
@@ -1206,6 +1337,25 @@ class MuseAIAgent(Agent):
             await self._chunk(session.session_id, await self._status_text(session))
             return True
 
+        if command == "compact":
+            await self._compact(session, "manual")
+            return True
+
+        if command == "clear":
+            await self._replace_thread(session)
+            session.context_handoff = ""
+            session.history.clear()
+            session.plan.clear()
+            session.touched_files.clear()
+            session.recent_calls.clear()
+            session.first_user_request = ""
+            session.latest_user_request = ""
+            if session.cancel.is_set():
+                raise Cancelled()
+            await self._update(session.session_id, acp.schema.AgentPlanUpdate(entries=[]))
+            await self._chunk(session.session_id, "上下文与计划已清空，已切换到新线程。")
+            return True
+
         if command == "mode":
             target = argument.strip().lower()
             if target not in MODES:
@@ -1247,12 +1397,20 @@ class MuseAIAgent(Agent):
     async def _status_text(self, session: Session) -> str:
         status = await self._upstream.status()
         pool = self._pool.stats().describe() if self._pool else "disabled"
+        threshold = self._config.compact_threshold_chars
+        context_usage = (
+            f"{session.thread_chars} / {threshold} chars "
+            f"({session.thread_chars / threshold:.1%})" if threshold
+            else f"{session.thread_chars} chars (auto-compact disabled)"
+        )
         lines = [
             "**museai-acp status**",
             "",
             f"- version: `{__version__}`",
             f"- mode: `{session.mode}`",
             f"- approval: `{session.approval.value}`",
+            f"- thread context: {context_usage}",
+            f"- compactions: {session.compactions}",
             f"- limits: rounds={self._config.max_tool_rounds}, "
             f"steps={self._config.max_tool_steps}, "
             f"shell_timeout={self._config.shell_timeout_sec}s",

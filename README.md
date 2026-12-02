@@ -430,13 +430,28 @@ silently ignores it. Without the handling above the symptom is misleading: `muse
 out, which looks like a server fault. The adapter now sets the proxy at the libcurl level, which is the
 only thing that actually reaches the WebSocket.
 
-### Slash commands
+### 上下文管理
+
+长任务默认在当前 thread 的累计发送与接收文本，加上下一条待发送消息超过 **240000 字符**时自动压缩。字符数包含系统提示词，是上下文用量的近似指标。`local_coding` 在工具执行结束、发送工具结果或续推消息前检查；`cloud_muse` 在新一轮对话发送前检查。
+
+压缩会向旧 thread 请求最多 6000 字符的交接摘要，再切换到新 thread，重新注入完整系统提示词、MCP 工具说明、`[CONTEXT HANDOFF]` 摘要、剩余计划及待发送消息。摘要回复不显示在聊天中，客户端只显示简短压缩提示。摘要请求失败或内容过短时，使用原始与最近请求、计划、成功编辑的文件路径和最近工具调用构建本地摘要。旧 thread 在后台删除；每轮最多压缩 3 次，达到上限后继续执行。
+
+| 配置项 | 默认值 | 作用 |
+| --- | --- | --- |
+| `MUSEAI_COMPACT_THRESHOLD_CHARS` | `240000` | 自动压缩阈值；`0` 关闭自动压缩，仍可手动 `/compact`。 |
+| `MUSEAI_MAX_TOOL_RESULT_CHARS` | `20000` | 单条工具结果发送上游前的字符上限，最小 `256`；保留首尾和截断提示，可用 `read_file` 行范围或 `search_files` 获取更多内容。 |
+
+本地 `history` 只保留最近 40 条记录。会话空闲时可执行 `/compact` 保留交接摘要并立即轮换，或执行 `/clear` 放弃上下文并清空计划、编辑路径与本地记录。`/status` 显示当前 thread 字符数、阈值、使用百分比和会话累计压缩次数。
+
+### 斜杠命令
 
 | Command | Effect |
 | :--- | :--- |
 | `/mode local_coding` \| `/mode cloud_muse` | Switch mode mid-session. |
 | `/status` | Shows version, mode, approval policy, tool-batch and tool-call limits, shell timeout, warm-pool state, login state, and cwd. |
 | `/clear-pool` | Delete warm threads and rebuild the pool. |
+| `/compact` | 立即压缩并轮换线程，显示压缩前字符数与摘要长度。 |
+| `/clear` | 清空上下文、计划及本地记录，切换新线程。 |
 | `/help` | Lists slash commands and the five local tools. |
 
 ---

@@ -95,6 +95,8 @@ class Config:
     max_idle_continues: int = 3
     checkpoint_rounds: int = 20
     protocol_refresh_rounds: int = 8
+    max_tool_result_chars: int = 20000
+    compact_threshold_chars: int = 240000
     read_limit_bytes: int = DEFAULT_READ_LIMIT_BYTES
     shell_output_limit: int = DEFAULT_SHELL_OUTPUT_LIMIT
     shell_timeout_sec: int = DEFAULT_SHELL_TIMEOUT_SEC
@@ -171,6 +173,8 @@ def load_config() -> Config:
         max_idle_continues=_env_int("MUSEAI_MAX_IDLE_CONTINUES", 3, minimum=0),
         checkpoint_rounds=_env_int("MUSEAI_CHECKPOINT_ROUNDS", 20, minimum=0),
         protocol_refresh_rounds=_env_int("MUSEAI_PROTOCOL_REFRESH_ROUNDS", 8, minimum=0),
+        max_tool_result_chars=_env_int("MUSEAI_MAX_TOOL_RESULT_CHARS", 20000, minimum=256),
+        compact_threshold_chars=_env_int("MUSEAI_COMPACT_THRESHOLD_CHARS", 240000, minimum=0),
         read_limit_bytes=_env_int(
             "MUSEAI_READ_LIMIT_BYTES", DEFAULT_READ_LIMIT_BYTES, minimum=1024
         ),
