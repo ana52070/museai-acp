@@ -373,4 +373,4 @@ The E2E script distinguishes ordinary transcripts from demo prompts mentioning `
 
 MIT. See [LICENSE](https://github.com/ana52070/museai-acp/blob/main/LICENSE).
 
-中文文档：[README.zh-CN.md](https://github.com/ana52070/museai-acp/blob/main/README.zh-CN.md)
+中文文档：[README.md](https://github.com/ana52070/museai-acp/blob/main/README.md)

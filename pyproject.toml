@@ -58,7 +58,7 @@ dev = [
 packages = ["src/museai_acp"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/museai_acp", "tests", "README.md", "README.zh-CN.md", "LICENSE"]
+include = ["src/museai_acp", "tests", "README.md", "README.en.md", "README.zh-CN.md", "LICENSE"]
 
 [tool.ruff]
 line-length = 100
