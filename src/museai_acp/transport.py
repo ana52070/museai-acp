@@ -436,6 +436,8 @@ class MuseCliTransport:
         emitted_text = pending.emitted_text
         last_text = pending.last_text
         saw_any = pending.saw_any
+        last_commentary = ""
+        commentary_changed_at = 0.0
 
         while time.monotonic() < deadline:
             if cancel is not None and cancel.is_set():
@@ -445,7 +447,19 @@ class MuseCliTransport:
                 lambda current: self._history_blocking(current, thread_id), throttle=False,
                 allow_reconnect=False,
             )
-            final_text, draft_text = _pick_reply(events, baseline)
+            final_text, draft_text, commentary = _pick_reply(events, baseline)
+            if commentary and commentary != last_commentary:
+                # The execution is alive and still working; keep waiting for the reply.
+                last_commentary = commentary
+                commentary_changed_at = time.monotonic()
+                saw_any = True
+                pending.saw_any = True
+            if (final_text is None and not draft_text and last_commentary
+                    and time.monotonic() - commentary_changed_at
+                    >= self._config.commentary_grace_sec):
+                # Only commentary and then silence: accept it rather than hang.
+                log.info("session %s: no reply after commentary; using it as the reply", thread_id)
+                final_text = last_commentary
 
             if draft_text and final_text is None:
                 saw_any = True
@@ -620,15 +634,23 @@ def _is_disconnected(exc: BaseException, gateway: Any = None) -> bool:
     )
 
 
-def _pick_reply(events: list[dict], baseline: int) -> tuple[str | None, str]:
-    """Return (final_text_or_None, latest_draft_text).
+def _pick_reply(events: list[dict], baseline: int) -> tuple[str | None, str, str]:
+    """Return (final_text_or_None, latest_draft_text, latest_commentary_text).
 
     Mirrors ``muse_cli.cli.is_reply``: a genuine reply is a ``message.assistant``
     event newer than the baseline, with no ``reply_to_message_id`` (proactive
     pushes are self-referential), and carrying a ``status`` once finished.
+
+    muse.ai may also publish interim *commentary* messages (``metadata.message_kind``
+    or ``metadata.recipient`` == ``"commentary"``) while the same execution keeps
+    working; they arrive with ``status: completed`` but are progress notes, not the
+    reply. Treating them as final made the adapter stop early and inject
+    continuation prompts into a still-running execution, so they are returned
+    separately and never count as the final reply.
     """
     final_text: str | None = None
     draft = ""
+    commentary = ""
 
     for event in events:
         if (event.get("seq") or 0) <= baseline:
@@ -641,12 +663,20 @@ def _pick_reply(events: list[dict], baseline: int) -> tuple[str | None, str]:
         text = payload.get("display_text") or payload.get("content") or ""
         if not text:
             continue
+        if _is_commentary(payload):
+            commentary = text
+            continue
         if payload.get("status"):
             final_text = text
         else:
             draft = text
 
-    return final_text, draft
+    return final_text, draft, commentary
+
+
+def _is_commentary(payload: dict) -> bool:
+    metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+    return "commentary" in (metadata.get("message_kind"), metadata.get("recipient"))
 
 
 def _short_identity(identity: Any) -> str | None:

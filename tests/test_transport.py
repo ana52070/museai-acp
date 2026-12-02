@@ -391,3 +391,47 @@ async def test_deleted_thread_releases_pending_reply(transport, monkeypatch):
     assert "thread" in transport._pending_sends
     assert await transport.close_thread("thread")
     assert "thread" not in transport._pending_sends
+
+
+def commentary(seq, text):
+    return {"seq": seq, "event_name": "message.assistant", "payload": {
+        "content": text, "status": "completed",
+        "metadata": {"message_kind": "commentary", "recipient": "commentary"},
+    }}
+
+
+def reply(seq, text):
+    return {"seq": seq, "event_name": "message.assistant", "payload": {
+        "content": text, "status": "completed", "metadata": {"message_kind": "message"},
+    }}
+
+
+async def test_commentary_is_not_the_final_reply(transport, monkeypatch):
+    """muse.ai interim commentary must not end the turn before the real reply."""
+    tool = '<muse_tool name="read_file">{"path": "a.py"}</muse_tool>'
+    history = iter([
+        [commentary(2, "Reading batch four.")],
+        [commentary(2, "Reading batch four."), commentary(3, "Still reading.")],
+        [commentary(2, "Reading batch four."), commentary(3, "Still reading."),
+         reply(4, "Reading batch four.\n" + tool)],
+    ])
+    monkeypatch.setattr(transport, "_history_blocking", lambda *args: next(history))
+    result = await transport._poll_reply(transport._gateway, "thread", 0, on_chunk=None, cancel=None)
+    assert result.text.endswith(tool)
+
+
+async def test_commentary_alone_is_accepted_after_grace(transport, monkeypatch):
+    transport._config.commentary_grace_sec = 0.05
+    monkeypatch.setattr(transport, "_history_blocking",
+                        lambda *args: [commentary(2, "All done, nothing else to do.")])
+    result = await transport._poll_reply(transport._gateway, "thread", 0, on_chunk=None, cancel=None)
+    assert result.text == "All done, nothing else to do."
+
+
+async def test_commentary_keeps_first_token_deadline_alive(transport, monkeypatch):
+    transport._config.first_token_timeout_sec = 0.0
+    transport._config.commentary_grace_sec = 60
+    history = iter([[commentary(2, "thinking")]] * 3 + [[commentary(2, "thinking"), reply(3, "ok")]])
+    monkeypatch.setattr(transport, "_history_blocking", lambda *args: next(history))
+    result = await transport._poll_reply(transport._gateway, "thread", 0, on_chunk=None, cancel=None)
+    assert result.text == "ok"

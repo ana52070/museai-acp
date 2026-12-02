@@ -111,6 +111,7 @@ class Config:
     reply_poll_timeout_sec: float = 240.0
     reply_poll_interval_sec: float = 1.0
     first_token_timeout_sec: float = 120.0
+    commentary_grace_sec: float = 30.0
 
     # --- behaviour ---
     default_mode: str = "local_coding"
@@ -203,6 +204,7 @@ def load_config() -> Config:
         reply_poll_timeout_sec=_env_float("MUSEAI_REPLY_TIMEOUT_SEC", 240.0),
         reply_poll_interval_sec=_env_float("MUSEAI_REPLY_POLL_SEC", 1.0),
         first_token_timeout_sec=_env_float("MUSEAI_FIRST_TOKEN_TIMEOUT_SEC", 120.0),
+        commentary_grace_sec=_env_float("MUSEAI_COMMENTARY_GRACE_SEC", 30.0),
         default_mode=_env_str("MUSEAI_MODE", "local_coding") or "local_coding",
         default_approval_mode=_env_str("MUSEAI_APPROVAL_MODE", "ask") or "ask",
         mock=_env_bool("MUSEAI_MOCK", False),
