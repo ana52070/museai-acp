@@ -341,13 +341,17 @@ def test_prompt_client_session_reference():
 
 
 async def test_session_metadata_logging_redaction_truncation_and_extraction(tmp_path, caplog):
+    import json
     import logging
 
     from museai_acp.acp_server import _format_meta_for_log
 
     agent, upstream, _ = await make_agent(tmp_path)
     try:
+        caplog.set_level(logging.INFO, logger="museai_acp.mock")
         caplog.set_level(logging.DEBUG, logger="museai_acp.server")
+        # 复现随机线程 ID 与短测试密钥相撞，脱敏断言应检查元数据记录。
+        logging.getLogger("museai_acp.mock").info("mock: created thread mock-1230cf3cdd3a")
         res1 = await agent.new_session(
             str(tmp_path),
             _meta={
@@ -358,11 +362,17 @@ async def test_session_metadata_logging_redaction_truncation_and_extraction(tmp_
         )
         s1 = agent._sessions[res1.session_id]
         assert s1.client_session_ref == "sessionId=214"
-        assert "session/new metadata:" in caplog.text
-        assert "secret-token-value" not in caplog.text
-        assert "k-123" not in caplog.text
-        assert "shh" not in caplog.text
-        assert "***" in caplog.text
+        metadata_records = [
+            record for record in caplog.records
+            if record.name == "museai_acp.server"
+            and record.getMessage().startswith("session/new metadata: ")
+        ]
+        assert len(metadata_records) == 1
+        logged_meta = json.loads(metadata_records[0].getMessage().partition(": ")[2])
+        assert logged_meta == {"_meta": {
+            "sessionId": 214, "authToken": "***",
+            "nested": {"api_key": "***", "password": "***", "clientSecret": "***"},
+        }}
 
         res2 = await agent.new_session(
             str(tmp_path),

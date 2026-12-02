@@ -77,10 +77,11 @@ museai-acp --mock
 | 检查 | 结果 |
 | :--- | :--- |
 | `.venv/Scripts/python -m ruff check .` | 通过，无 lint 错误。 |
-| `.venv/Scripts/python -m pytest -q` | **889 通过、1 跳过，200.65 秒**；跳过项为非 Windows 专用代理断言，本轮未复现 npm 测试的本机代理相关失败。 |
+| `.venv/Scripts/python -m pytest -q` | **890 通过、1 跳过，201.45 秒**；跳过项为非 Windows 专用代理断言，本轮未复现 npm 测试的本机代理相关失败。 |
 | `.venv/Scripts/python -m museai_acp --selftest` | **11 通过、0 失败、0 跳过**，`ok: true`，登录检查通过。 |
 | `uv lock --check` | 通过；Python 元数据、模块版本、npm 和锁文件均为 `0.2.0`。 |
 | MCP 超时清理与并发安装重复验证 | 连续 5 轮，每轮 3 个用例，共 **15 次通过**。 |
+| MCP 启动超时与日志碰撞重复验证 | 连续 5 轮，每轮 3 个用例，共 **15 次通过**；受控启动延迟复现旧实现的子进程泄漏，修复后清理通过。 |
 
 PR CI 覆盖 Windows、macOS、Linux 的 Python 3.11、3.12、3.13，以及 wheel/sdist 构建与安装验证。
 
@@ -95,6 +96,7 @@ PR CI 覆盖 Windows、macOS、Linux 的 Python 3.11、3.12、3.13，以及 whee
 - **取消、流式顺序与清理。** 所有取消路径发送终态工具通知，shell 取消向下传播；文本更新按 FIFO 先于工具通知发出；修复关闭时线程清理、孤儿清理及热池鉴权失败后的回填。
 - **安全与安装器。** 强化 shell 路径和环境变量检查、按命令头限定永久审批、原子编辑、流式工具标签解析；npm 下载增加并发锁、原子 staging 和 SHA-256 sidecar，Release 上传对应校验文件。可设 `MUSEAI_ACP_REQUIRE_SHA256=1` 强制校验。
 - **跨平台清理与安装竞争。** 修复 Windows MCP 连接超时后的子进程退出等待；串行回收陈旧安装锁，并保留存活安装进程的锁，避免并发启动器重复安装。测试归档的填充移入压缩包内部，兼容 GNU tar 的严格 gzip 检查。
+- **MCP 启动交接与偶发测试。** 在 SDK 接管进程和流后应用包含启动耗时的连接超时，避免启动交接中取消导致子进程泄漏；脱敏测试直接校验元数据字段，避免短测试密钥与随机线程 ID 碰撞造成误报。
 
 ## Upgrade notes
 

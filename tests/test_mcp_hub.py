@@ -155,6 +155,47 @@ async def test_http_and_sse_real_transports(transport, schema, tmp_path, monkeyp
         proc.wait(timeout=10)
 
 
+@pytest.mark.asyncio
+async def test_slow_stdio_startup_does_not_orphan_process(tmp_path, monkeypatch):
+    """子进程已创建但 SDK 尚未取得句柄时，超时仍等待资源进入可清理状态。"""
+    import mcp.client.stdio as stdio
+
+    original_create = stdio._create_platform_compatible_process
+    started = asyncio.Event()
+    release = asyncio.Event()
+    processes = []
+
+    async def delayed_create(*args, **kwargs):
+        process = await original_create(*args, **kwargs)
+        processes.append(process)
+        started.set()
+        await release.wait()
+        return process
+
+    monkeypatch.setattr(stdio, "_create_platform_compatible_process", delayed_create)
+    hung = McpServerStdio(
+        name="slow-start", command=sys.executable,
+        args=["-c", "import time; time.sleep(300)"], env=[],
+    )
+    hub = McpHub(cwd=str(tmp_path), connect_timeout=0.2)
+    connecting = asyncio.create_task(hub.connect([hung]))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        await asyncio.sleep(0.3)
+        release.set()
+        await asyncio.wait_for(connecting, 8)
+        assert "timed out" in hub.servers[0].error
+        assert not process_alive(processes[0].pid)
+    finally:
+        release.set()
+        await hub.aclose()
+        await asyncio.gather(connecting, return_exceptions=True)
+        for process in processes:
+            if process_alive(process.pid):
+                process.kill()
+                await process.wait()
+
+
 def test_content_conversion_and_structured_fallback():
     data = base64.b64encode(b"abc").decode()
     result = CallToolResult(content=[

@@ -115,13 +115,7 @@ class McpHub:
             raise
 
     async def _wait_ready(self, state: _Server) -> None:
-        try:
-            await asyncio.wait_for(state.ready.wait(), self.connect_timeout)
-        except TimeoutError:
-            state.error = f"Connection timed out after {self.connect_timeout}s"
-            log.warning("MCP %s: %s", state.name, state.error)
-            state.task.cancel()
-            await asyncio.gather(state.task, return_exceptions=True)
+        await state.ready.wait()
 
     def _transport(self, spec):
         if isinstance(spec, McpServerStdio):
@@ -140,22 +134,30 @@ class McpHub:
             if not isinstance(spec, (McpServerStdio, HttpMcpServer, SseMcpServer)):
                 raise ValueError(f"Unsupported MCP transport: {type(spec).__name__}")
             cancelled = False
+            deadline = asyncio.get_running_loop().time() + self.connect_timeout
             async with self._transport(spec) as streams, ClientSession(*streams[:2]) as session:
                 try:
-                    await session.initialize()
-                    tools = []
-                    cursor = None
-                    while True:
-                        page = await session.list_tools(cursor=cursor)
-                        tools.extend(page.tools)
-                        cursor = page.nextCursor
-                        if not cursor:
-                            break
+                    # SDK 取得进程/流的所有权后才触发超时，避免在启动句柄交接中取消。
+                    # deadline 包含启动耗时；超时异常在 SDK 上下文内部转化后正常清理。
+                    async with asyncio.timeout_at(deadline):
+                        await session.initialize()
+                        tools = []
+                        cursor = None
+                        while True:
+                            page = await session.list_tools(cursor=cursor)
+                            tools.extend(page.tools)
+                            cursor = page.nextCursor
+                            if not cursor:
+                                break
                     state.discovered = tools
                     state.tool_count = len(tools)
                     state.session = session
                     state.ready.set()
                     await state.stop.wait()
+                except TimeoutError:
+                    # SDK 的任务组会包装异常，提前保留用户可读的超时原因。
+                    state.error = f"Connection timed out after {self.connect_timeout}s"
+                    raise
                 except asyncio.CancelledError:
                     # 先正常退出 SDK 上下文，完成子进程终止与等待，再传播取消。
                     # 直接携带取消退出会令 AnyIO 的清理等待也被取消。
@@ -164,8 +166,11 @@ class McpHub:
                 raise asyncio.CancelledError
         except asyncio.CancelledError:
             raise
+        except TimeoutError:
+            state.error = f"Connection timed out after {self.connect_timeout}s"
+            log.warning("MCP %s: %s", state.name, state.error)
         except Exception as exc:  # noqa: BLE001 - 单个服务故障不影响会话
-            state.error = _error_text(exc)
+            state.error = state.error or _error_text(exc)
             log.warning("MCP %s connection failed: %s", state.name, state.error)
         finally:
             state.session = None
