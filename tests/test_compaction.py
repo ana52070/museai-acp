@@ -468,6 +468,17 @@ async def test_huge_tool_batch_fits_transport_limit_without_needless_compaction(
     assert all("[HANDOFF SUMMARY REQUEST]" not in text for _, text in upstream.messages)
 
 
+async def test_identical_calls_in_one_batch_run_once(setup_agent, tmp_path):
+    agent, upstream, session, _ = setup_agent
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    edit = tool("edit_file", path="a.py", old_text="x = 1", new_text="x = 2")
+    upstream.replies = [edit + "\n\n" + edit, "完成。"]
+    await ask(agent, session, "改一下")
+    assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 2\n"
+    assert upstream.messages[1][1].count("[OK]") == 1
+    assert "[ERROR]" not in upstream.messages[1][1]
+
+
 async def test_oversized_message_is_clamped_at_send(setup_agent):
     agent, upstream, session, _ = setup_agent
     upstream.replies = ["好的。"]

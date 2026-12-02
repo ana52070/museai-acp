@@ -434,4 +434,28 @@ async def test_commentary_keeps_first_token_deadline_alive(transport, monkeypatc
     history = iter([[commentary(2, "thinking")]] * 3 + [[commentary(2, "thinking"), reply(3, "ok")]])
     monkeypatch.setattr(transport, "_history_blocking", lambda *args: next(history))
     result = await transport._poll_reply(transport._gateway, "thread", 0, on_chunk=None, cancel=None)
-    assert result.text == "ok"
+    assert result.text == "thinking\n\nok"
+
+
+async def test_tool_tags_in_commentary_are_kept(transport, monkeypatch):
+    """Real-model regression: tags arrived in commentary, final message said only 'sent'."""
+    edit = '<muse_tool name="edit_file">{"path": "a.py", "edits": []}</muse_tool>'
+    history = iter([
+        [commentary(2, "Batch two.\n\n" + edit)],
+        [commentary(2, "Batch two.\n\n" + edit), reply(3, "Edits sent, waiting for results.")],
+    ])
+    monkeypatch.setattr(transport, "_history_blocking", lambda *args: next(history))
+    result = await transport._poll_reply(transport._gateway, "thread", 0, on_chunk=None, cancel=None)
+    assert edit in result.text and result.text.count("<muse_tool") == 1
+    assert result.text.endswith("Edits sent, waiting for results.")
+
+
+def test_merge_reply_drops_repeats_and_restatements():
+    from museai_acp.transport import _merge_reply
+
+    tag = '<muse_tool name="list_files">{}</muse_tool>'
+    merged = _merge_reply(["Look.\n\n" + tag, "Look.\n\n" + tag, "Reading"], "Reading batch.\n" + tag)
+    assert merged.count(tag) == 2  # the duplicate commentary collapses; final keeps its own
+    assert "Reading\n\n" not in merged and merged.endswith("Reading batch.\n" + tag)
+
+

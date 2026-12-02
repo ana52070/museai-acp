@@ -25,7 +25,7 @@ import contextlib
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
 from . import proxy
@@ -101,6 +101,7 @@ class _PendingSend:
     emitted_text: str = ""
     last_text: str = ""
     saw_any: bool = False
+    commentaries: dict = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -436,8 +437,8 @@ class MuseCliTransport:
         emitted_text = pending.emitted_text
         last_text = pending.last_text
         saw_any = pending.saw_any
-        last_commentary = ""
-        commentary_changed_at = 0.0
+        commentaries: dict[int, str] = dict(pending.commentaries)
+        commentary_changed_at = time.monotonic()
 
         while time.monotonic() < deadline:
             if cancel is not None and cancel.is_set():
@@ -447,19 +448,30 @@ class MuseCliTransport:
                 lambda current: self._history_blocking(current, thread_id), throttle=False,
                 allow_reconnect=False,
             )
-            final_text, draft_text, commentary = _pick_reply(events, baseline)
-            if commentary and commentary != last_commentary:
+            final_text, draft_text, new_commentary = _pick_reply(events, baseline)
+            changed = False
+            for seq, text in new_commentary:
+                if commentaries.get(seq) != text:
+                    commentaries[seq] = text
+                    changed = True
+            if changed:
                 # The execution is alive and still working; keep waiting for the reply.
-                last_commentary = commentary
                 commentary_changed_at = time.monotonic()
+                pending.commentaries = dict(commentaries)
                 saw_any = True
                 pending.saw_any = True
-            if (final_text is None and not draft_text and last_commentary
+            if (final_text is None and not draft_text and commentaries
                     and time.monotonic() - commentary_changed_at
                     >= self._config.commentary_grace_sec):
                 # Only commentary and then silence: accept it rather than hang.
                 log.info("session %s: no reply after commentary; using it as the reply", thread_id)
-                final_text = last_commentary
+                final_text = ""
+            if final_text is not None and commentaries:
+                # Commentary can carry the <muse_tool> tags while the final message
+                # only says "sent"; the reply is all of them together.
+                final_text = _merge_reply(
+                    [commentaries[seq] for seq in sorted(commentaries)], final_text,
+                )
 
             if draft_text and final_text is None:
                 saw_any = True
@@ -634,8 +646,9 @@ def _is_disconnected(exc: BaseException, gateway: Any = None) -> bool:
     )
 
 
-def _pick_reply(events: list[dict], baseline: int) -> tuple[str | None, str, str]:
-    """Return (final_text_or_None, latest_draft_text, latest_commentary_text).
+def _pick_reply(events: list[dict], baseline: int
+                ) -> tuple[str | None, str, list[tuple[int, str]]]:
+    """Return (final_text_or_None, latest_draft_text, [(seq, commentary_text), ...]).
 
     Mirrors ``muse_cli.cli.is_reply``: a genuine reply is a ``message.assistant``
     event newer than the baseline, with no ``reply_to_message_id`` (proactive
@@ -643,14 +656,15 @@ def _pick_reply(events: list[dict], baseline: int) -> tuple[str | None, str, str
 
     muse.ai may also publish interim *commentary* messages (``metadata.message_kind``
     or ``metadata.recipient`` == ``"commentary"``) while the same execution keeps
-    working; they arrive with ``status: completed`` but are progress notes, not the
+    working; they arrive with ``status: completed`` but are not the end of the
     reply. Treating them as final made the adapter stop early and inject
-    continuation prompts into a still-running execution, so they are returned
-    separately and never count as the final reply.
+    continuation prompts into a still-running execution, so they never end the
+    turn; but they may carry the ``<muse_tool>`` tags themselves, so they are
+    returned to be merged into the reply.
     """
     final_text: str | None = None
     draft = ""
-    commentary = ""
+    commentary: list[tuple[int, str]] = []
 
     for event in events:
         if (event.get("seq") or 0) <= baseline:
@@ -664,7 +678,7 @@ def _pick_reply(events: list[dict], baseline: int) -> tuple[str | None, str, str
         if not text:
             continue
         if _is_commentary(payload):
-            commentary = text
+            commentary.append((event.get("seq") or 0, text))
             continue
         if payload.get("status"):
             final_text = text
@@ -672,6 +686,20 @@ def _pick_reply(events: list[dict], baseline: int) -> tuple[str | None, str, str
             draft = text
 
     return final_text, draft, commentary
+
+
+def _merge_reply(commentaries: list[str], final_text: str) -> str:
+    """Join commentary and the final message, dropping repeats and restatements."""
+    parts = [text.strip() for text in [*commentaries, final_text] if text.strip()]
+    kept: list[str] = []
+    for index, text in enumerate(parts):
+        later = parts[index + 1:]
+        if any(other.startswith(text) for other in later):
+            continue  # restated (usually extended) by a later message
+        if text in kept:
+            continue
+        kept.append(text)
+    return "\n\n".join(kept)
 
 
 def _is_commentary(payload: dict) -> bool:

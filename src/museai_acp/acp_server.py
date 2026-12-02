@@ -963,6 +963,20 @@ class MuseAIAgent(Agent):
                     )
                 return
 
+            # muse.ai can publish the same tool call twice (a commentary message and
+            # its restatement); running an identical call twice in one batch is never
+            # intended and would double-apply edits.
+            unique_calls: list[ToolCall] = []
+            seen_keys: set[tuple[str, str]] = set()
+            for call in calls:
+                key = (call.name, json.dumps(call.arguments, sort_keys=True, ensure_ascii=True))
+                if key in seen_keys and not call.notes:
+                    log.info("dropping duplicate %s call in one batch", call.name)
+                    continue
+                seen_keys.add(key)
+                unique_calls.append(call)
+            calls = unique_calls
+
             for index, call in enumerate(calls):
                 if call.name == "task_done":
                     if index + 1 < len(calls):

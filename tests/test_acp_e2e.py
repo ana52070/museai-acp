@@ -2088,7 +2088,10 @@ async def test_loop_breaker_resets_after_different_call(agent_setup):
 
 
 @pytest.mark.asyncio
-async def test_loop_breaker_note_reaches_upstream(agent_setup):
+async def test_identical_calls_in_one_batch_collapse_before_loop_breaker(agent_setup):
+    """Same call repeated in one batch is deduplicated (muse.ai restates commentary),
+    so it runs once; repeated failures across rounds are still caught by the loop
+    breaker (see the cross-round test below)."""
     from museai_acp.prompts import loop_breaker_note
 
     agent, session, upstream, _ = agent_setup
@@ -2103,7 +2106,8 @@ async def test_loop_breaker_note_reaches_upstream(agent_setup):
 
     await agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
 
-    assert loop_breaker_note("read_file", 3) in upstream.sent[1]
+    assert upstream.sent[1].count("[ERROR]") == 1
+    assert loop_breaker_note("read_file", 3) not in upstream.sent[1]
 
 
 @pytest.mark.asyncio
