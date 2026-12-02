@@ -844,6 +844,43 @@ async def test_auto_nudge_recovers_into_real_tool_execution(agent_setup, tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fragment", ["工作", "", "The current profile is:"])
+async def test_auto_nudge_recovers_fragment_after_tool_result(agent_setup, tmp_path, fragment):
+    (tmp_path / "profiles.yaml").write_text("current: fixture-profile\n", encoding="utf-8")
+    agent, session, upstream, client = agent_setup
+    _install_scripted_upstream(
+        upstream,
+        [
+            _tool_tag("list_files", path="."),
+            fragment,
+            _tool_tag("read_file", path="profiles.yaml"),
+            "当前配置是 fixture-profile。",
+        ],
+    )
+
+    await agent.prompt(
+        session.session_id, [{"type": "text", "text": "你看看当前配置。"}]
+    )
+
+    assert "profiles.yaml" in upstream.sent[1]
+    assert "Auto-nudge attempt 1" in upstream.sent[2]
+    assert "current: fixture-profile" in upstream.sent[3]
+    assert session.tool_executions == 2
+    assert "当前配置是 fixture-profile。" in _agent_text(client)
+
+
+@pytest.mark.asyncio
+async def test_auto_nudge_preserves_complete_short_answer_after_tool_result(agent_setup):
+    agent, session, upstream, client = agent_setup
+    _install_scripted_upstream(upstream, [_tool_tag("list_files", path="."), "正常。"])
+
+    await agent.prompt(session.session_id, [{"type": "text", "text": "核对目录。"}])
+
+    assert len(upstream.sent) == 2
+    assert "正常。" in _agent_text(client)
+
+
+@pytest.mark.asyncio
 async def test_auto_nudge_exhaustion_preserves_continue_hint(agent_setup):
     from museai_acp.prompts import auto_nudge_message
 

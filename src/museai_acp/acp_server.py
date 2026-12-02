@@ -544,11 +544,18 @@ class MuseAIAgent(Agent):
                 raise Cancelled()
 
             if not calls:
-                intentional = (
-                    self._upstream.name != "mock"
-                    and _should_auto_nudge(reply)
+                stripped_reply = reply.strip()
+                intentional_reply = _should_auto_nudge(reply)
+                incomplete_after_tools = not intentional_reply and session.tool_rounds > 0 and (
+                    not stripped_reply
+                    or re.fullmatch(r"[\u4e00-\u9fff]{1,2}", stripped_reply) is not None
+                    or ("\n" not in stripped_reply and stripped_reply.endswith((":", "：")))
                 )
-                if intentional:
+                should_retry = (
+                    self._upstream.name != "mock"
+                    and (incomplete_after_tools or intentional_reply)
+                )
+                if should_retry:
                     has_budget = (
                         session.tool_rounds < self._config.max_tool_rounds
                         and session.tool_steps < self._config.max_tool_steps
@@ -560,13 +567,15 @@ class MuseAIAgent(Agent):
                     ):
                         consecutive_nudges += 1
                         total_nudges += 1
-                        pending = auto_nudge_message(consecutive_nudges)
+                        pending = auto_nudge_message(
+                            consecutive_nudges, incomplete_after_tools=incomplete_after_tools
+                        )
                         continue
 
-                    log.warning("upstream stopped before emitting a tool call")
+                    log.warning("upstream stopped without a complete answer or another tool call")
                     await self._chunk(
                         session.session_id,
-                        "\n\n_(muse.ai stopped before emitting a tool call; "
+                        "\n\n_(muse.ai stopped without a complete answer or another tool call; "
                         "send 'continue' to retry.)_",
                     )
 

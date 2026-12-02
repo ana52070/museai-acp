@@ -203,8 +203,15 @@ APPROVAL_NOTES = {
 }
 
 
-def auto_nudge_message(attempt: int = 1) -> str:
-    """Request tool calls after an intention-only reply."""
+def auto_nudge_message(attempt: int = 1, *, incomplete_after_tools: bool = False) -> str:
+    """Request continuation after an intention-only or incomplete reply."""
+    if incomplete_after_tools:
+        return (
+            f"[HARNESS NOTICE] Auto-nudge attempt {attempt}: your last response after "
+            "the local tool results was incomplete. Use the existing results and resume "
+            "the user's task. Emit the next <muse_tool> call(s) if evidence is missing, "
+            "or provide a complete answer that cites the evidence you already have."
+        )
     return (
         f"[HARNESS NOTICE] Auto-nudge attempt {attempt}: you stopped after stating "
         "an intention without emitting any <muse_tool> tag. Immediately emit the "
