@@ -275,6 +275,66 @@ async def test_send_dispatch_failure_can_be_retried(transport, monkeypatch):
     assert len(dispatched) == 2
 
 
+@pytest.mark.parametrize("message, code", [
+    # Exact error reported by a user: WebSocket send aborted mid-turn.
+    ("Failed to WS_SEND, curl: (43) Send failure: Connection was aborted. "
+     "See https://curl.se/libcurl/c/libcurl-errors.html first for more details.", 43),
+    ("Failed to WS_RECV, curl: (56) Failure when receiving data from the peer", 56),
+    ("curl: (7) Failed to connect to gateway port 443", 7),
+    ("curl: (35) OpenSSL SSL_connect: SSL_ERROR_SYSCALL", 35),
+])
+def test_curl_transport_errors_are_retryable_disconnects(message, code):
+    from curl_cffi import CurlError
+
+    from museai_acp.transport import _is_disconnected, _translate_exception
+
+    exc = CurlError(message, code=code)
+    assert _is_disconnected(exc)
+    translated = _translate_exception(exc)
+    assert translated.retryable and "connection interrupted" in str(translated)
+
+
+def test_unrelated_curl_errors_are_not_disconnects():
+    from curl_cffi import CurlError
+
+    from museai_acp.transport import _is_disconnected
+
+    assert not _is_disconnected(CurlError("curl: (3) URL using bad/illegal format", code=3))
+
+
+async def test_ws_send_abort_drops_gateway_and_resend_succeeds(transport, monkeypatch):
+    """A WS_SEND failure means the message never left: reconnect and send it again."""
+    from curl_cffi import CurlError
+
+    dispatched = []
+    connects = []
+    monkeypatch.setattr(transport, "_baseline_blocking", lambda *args: 0)
+
+    async def cached_connect():
+        if transport._gateway is None:
+            connects.append(True)
+            transport._gateway = SimpleNamespace(close=lambda: None)
+        return transport._gateway
+
+    monkeypatch.setattr(transport, "_connect", cached_connect)
+
+    def dispatch(*args):
+        dispatched.append(True)
+        if len(dispatched) == 1:
+            raise CurlError("Failed to WS_SEND, curl: (43) Send failure: Connection was aborted.",
+                            code=43)
+
+    monkeypatch.setattr(transport, "_dispatch_blocking", dispatch)
+    monkeypatch.setattr(transport, "_history_blocking", lambda *args: event("done", final=True))
+    with pytest.raises(UpstreamError) as info:
+        await transport.send("thread", "hello")
+    assert info.value.retryable
+    assert transport._gateway is None  # the dead connection is dropped
+    assert (await transport.send("thread", "hello")).text == "done"
+    assert len(dispatched) == 2
+    assert connects == [True]  # exactly one fresh connection for the retry
+
+
 async def test_send_resumes_poll_without_redispatch_or_duplicate_chunks(transport, monkeypatch):
     dispatched = []
     baselines = []
