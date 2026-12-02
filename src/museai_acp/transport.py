@@ -632,18 +632,48 @@ def _is_disconnected(exc: BaseException, gateway: Any = None) -> bool:
         or getattr(getattr(gateway, "ws", None), "closed", None) is True
     ):
         return True
+    # curl_cffi raises a plain CurlError (not an OSError) for transport failures,
+    # e.g. "Failed to WS_SEND, curl: (43) Send failure: Connection was aborted".
+    # Its WebSocket path does not always report a meaningful code, so match the
+    # code when it is a known network failure and fall back to the message.
+    if any(_is_curl_network_error(error) for error in chain):
+        return True
     if any(isinstance(error, TimeoutError) or "timeout" in type(error).__name__.lower()
            for error in chain):
         return False
     return any(
         isinstance(error, (OSError, EOFError, ConnectionError))
         or "websocket" in type(error).__name__.lower()
-        or any(word in str(error).lower() for word in (
-            "websocket", "socket closed", "connection closed", "connection reset",
-            "connection lost", "disconnected", "gateway is closed", "gateway closed", "stream reset",
-        ))
+        or any(word in str(error).lower() for word in _DISCONNECT_WORDS)
         for error in chain
     )
+
+
+# curl error codes that mean the connection itself failed and a fresh connection
+# may succeed: resolve/connect failures, TLS handshake, empty reply, send/recv
+# failures and transfer timeouts.
+_CURL_NETWORK_CODES = frozenset({6, 7, 28, 35, 52, 55, 56})
+_DISCONNECT_WORDS = (
+    "websocket", "socket closed", "connection closed", "connection reset",
+    "connection lost", "disconnected", "gateway is closed", "gateway closed", "stream reset",
+    "connection was aborted", "connection aborted", "connection refused", "broken pipe",
+    "send failure", "recv failure", "failure when receiving data",
+    "failed to ws_send", "failed to ws_recv", "empty reply from server",
+    "network is unreachable", "ssl_read", "ssl_write",
+)
+
+
+def _is_curl_network_error(error: BaseException) -> bool:
+    if "curl" not in type(error).__name__.lower():
+        return False
+    code = getattr(error, "code", None)
+    try:
+        if code is not None and int(code) in _CURL_NETWORK_CODES:
+            return True
+    except (TypeError, ValueError):
+        pass
+    message = str(error).lower()
+    return any(word in message for word in _DISCONNECT_WORDS)
 
 
 def _pick_reply(events: list[dict], baseline: int
