@@ -239,18 +239,43 @@ async function acquireInstallLock() {
     } catch (err) {
       if (err.code !== "EEXIST") throw err;
       try {
-        const stat = await fsp.stat(lockPath);
-        let ts = stat.mtimeMs;
+        // 用独立的排他锁串行回收；拿到回收锁后重新读取当前安装锁。
+        // 多个启动器不能根据旧 stat 结果删除另一个启动器刚取得的新锁。
+        const reclaimPath = `${lockPath}.reclaim`;
+        let reclaim;
         try {
-          const metadata = JSON.parse(await fsp.readFile(lockPath, "utf8"));
-          if (Number.isFinite(metadata.ts)) ts = Math.max(ts, metadata.ts);
-        } catch (readError) {
-          if (readError.code === "ENOENT") continue;
-          if (!(readError instanceof SyntaxError)) throw readError;
+          reclaim = await fsp.open(reclaimPath, "wx");
+        } catch (reclaimError) {
+          if (reclaimError.code !== "EEXIST") throw reclaimError;
         }
-        if (Date.now() - ts > 300000) {
-          await fsp.rm(lockPath, { force: true });
-          continue;
+        if (reclaim) {
+          try {
+            const stat = await fsp.stat(lockPath);
+            let ts = stat.mtimeMs;
+            let ownerAlive = false;
+            try {
+              const metadata = JSON.parse(await fsp.readFile(lockPath, "utf8"));
+              if (Number.isFinite(metadata.ts)) ts = Math.max(ts, metadata.ts);
+              if (Number.isInteger(metadata.pid) && metadata.pid > 0) {
+                try {
+                  process.kill(metadata.pid, 0);
+                  ownerAlive = true;
+                } catch (pidError) {
+                  if (pidError.code !== "ESRCH") ownerAlive = true;
+                }
+              }
+            } catch (readError) {
+              if (readError.code === "ENOENT") continue;
+              if (!(readError instanceof SyntaxError)) throw readError;
+            }
+            if (!ownerAlive && Date.now() - ts > 300000) {
+              await fsp.rm(lockPath, { force: true });
+              continue;
+            }
+          } finally {
+            await reclaim.close();
+            await fsp.rm(reclaimPath, { force: true });
+          }
         }
       } catch (statError) {
         if (statError.code !== "ENOENT") throw statError;

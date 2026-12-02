@@ -24,7 +24,7 @@ Two modes, switched at any time from the client:
 
 | Mode | What runs | Local tools | muse.ai cloud abilities |
 | :--- | :--- | :--- | :--- |
-| **`local_coding`** (default) | You talk to the muse.ai agent, but all file and shell work happens **on your machine** through four sandboxed tools | ✅ `list_files`, `read_file`, `edit_file`, `run_shell` | ❌ explicitly forbidden by prompt |
+| **`local_coding`** (default) | You talk to the muse.ai agent, but all file and shell work happens **on your machine** 通过 10 个本地适配工具 | ✅ `list_files`, `read_file`, `search_files`, `glob_files`, `write_file`, `edit_file`, `run_shell`, `shell_output`, `kill_shell`, `web_fetch` | ❌ explicitly forbidden by prompt |
 | **`cloud_muse`** | Pure pass-through: the native container-free cloud agent does the work | ❌ | ✅ browsing, Muse Mail, Goals/Tasks, image generation — all four verified live, see below |
 
 Three approval policies:
@@ -34,6 +34,33 @@ Three approval policies:
 | **`ask`** (default) | auto | auto | **prompt** | **prompt** |
 | `read_only` | auto | auto | refused | refused |
 | `auto` | auto | auto | auto | auto |
+
+### Local tools and long-task behavior
+
+| Tool | Capability |
+| :--- | :--- |
+| `list_files` | Lists the workspace directory tree (default depth 3). |
+| `read_file` | Reads numbered text lines; defaults to lines 1–400 with a 128 KiB byte cap. |
+| `search_files` | Searches text or regex inside the workspace, with `path`, `glob`, and case-sensitivity options; returns up to 50 matches by default. |
+| `edit_file` | Applies exact text replacements and supports an `edits` array for atomic multi-hunk edits in one file; whole-file replacement requires an explicit `overwrite=true`. |
+| `run_shell` | 在工作区运行命令；前台默认超时 120 秒并推送快照，`background=true` 立即返回 `shell_id`。 |
+| `glob_files` | `pattern` 支持 `**`，跳过噪声目录，按修改时间倒序返回；默认最多 200 条，超限显示总数。 |
+| `write_file` | 创建或整体覆盖文件；覆盖前必须在本会话通过 `read_file` 读取，审批与 `edit_file` 一致并展示 diff。 |
+| `shell_output` | 按 `shell_id` 增量读取合并输出、状态及退出码，`wait_sec` 可等待 0–60 秒。 |
+| `kill_shell` | 结束当前会话启动的指定后台进程树，自动放行。 |
+| `web_fetch` | 抓取 HTTP(S) 网页并提取可读文本；30 秒超时、5 MiB 下载上限，默认返回 20000 字符。 |
+
+后台 shell 每会话最多同时运行 8 个，每个输出缓冲最多 1 MiB，超限丢弃最旧内容并提示；关闭、替换或退出会话时结束全部进程树。`/status` 显示运行中的 shell，`/shells` 显示全部 shell 的命令、状态、运行时长和退出码。长服务、监听和长构建使用 `background=true`，再用 `shell_output` 检查。
+
+`web_fetch` 在 `ask` 模式逐次询问，可按主机选择“始终允许”（仅本会话）；`read_only` 拒绝，`auto` 自动允许公网地址。私有、回环及链路本地地址必须在 `ask` 中批准，`auto` 拒绝，防止 SSRF 访问内网。重定向逐跳校验，不继承其他私有主机的授权。环境代理保持生效，兼容 `NO_PROXY` 中的 `[::1]`；当请求实际经 HTTP(S) 代理发出（匹配代理环境变量且未被 `NO_PROXY` 绕过）时跳过对本地 fake-ip DNS 结果的私网拦截，但仍拒绝或询问私有 IP 字面量及 `localhost` / `*.localhost` / `*.local` 主机名。
+
+网络暂时故障最多重试 3 次，退避 1、3、8 秒并显示提示，取消可立即打断退避。消息已发送后发生轮询断线时，重连继续读取原回复，避免重复发送。认证失败直接报告。恢复持久化会话时，若原审批为 `auto` 而配置默认不是 `auto`，重置为默认策略并提示，可在客户端审批设置重新启用。
+
+一次用户请求默认最多执行 200 批工具调用、累计处理 600 个执行工具调用；每批最多处理前 12 个调用。`update_plan` 和 `task_done` 不占累计调用预算，也不需要审批。超出单批上限的调用留待后续批次；接近硬上限时提醒模型完成验证并整理结果。每 20 批发送检查点，要求先更新计划再继续；每 8 批重新注入精简工具协议，提醒中包含本会话 MCP 工具名。
+
+`local_coding` 的多步骤任务先用 `update_plan` 建立计划，每完成一项更新进度。计划跨同一会话的用户请求保留；新请求与旧计划无关时，先用 `update_plan` 清空（`items: []`）或替换计划，清空时客户端收到空计划更新。创建计划后，应完成全部计划项，或用 `task_done` 如实列出 `remaining` 并输出最终摘要。仅当计划仍有未完成项且本次请求已执行工具或有效更新计划时，适配器才要求继续执行；遇到向用户提问则等待回答。默认连续无进展续推最多 3 次，真实执行工具或有效更新计划后清零，耗尽后显示手动发送 `continue` 的提示。其余情况保留原来的意图与工具后片段识别：默认连续 nudge 最多 2 次、每次用户请求合计最多 4 次。若非 mock 上游返回长度不超过 600 字符（去空白）的无工具调用非提问回复且未命中 nudge，适配器会发送隐藏的完成确认探针（默认每轮最多 `MUSEAI_COMPLETION_PROBE_LIMIT=2` 次）：回复 `DONE` 即静默结束本轮且不写入客户端消息与本地历史，若输出工具调用或后续内容则继续执行或展示。没有未完成计划时，工具后的完整最终答案直接结束，`task_done` 可选；本次请求未用工具的完整回答也不会被旧计划触发续推。内置离线 mock 跳过意图与片段重试及完成确认探针；`cloud_muse` 继续透传。
+
+Like file reads, `search_files` is auto-approved inside the path sandbox under both `ask` and `read_only` policies. For multi-hunk edits, the approval dialog previews each requested hunk in order, and the completed result reports the full before-and-after file contents.
 
 ### What `cloud_muse` can actually do
 
@@ -69,7 +96,7 @@ flowchart LR
     PIPE["parser.py<br/>streaming &lt;muse_tool&gt; parser"]
     POOL["thread_pool.py<br/>warm thread pool (0-2)"]
     SAFE["security.py<br/>realpath sandbox<br/>command whitelist"]
-    TOOLS["tools.py<br/>4 atomic tools<br/>unified diff"]
+    TOOLS["tools.py<br/>5 atomic tools<br/>unified diff"]
     TX["transport.py<br/>min interval · error classes"]
   end
 
@@ -106,7 +133,14 @@ In `local_coding` mode the muse.ai agent is told, in the system prompt, to expre
 <muse_tool name="edit_file">{"path": "hello.py", "old_text": "", "new_text": "print('hi')\n", "create_if_missing": true}</muse_tool>
 ```
 
-`parser.py` is a streaming state machine, not a regex: it holds back any suffix that could still become `<muse_tool`, so half-written tags never flash into the chat body, then emits each call as a real `tool_call` update with a unified diff for approval.
+`parser.py` is a streaming state machine, not a regex: it holds back any suffix that could still become `<muse_tool`, so half-written tags never flash into the chat body, then emits each call as a real `tool_call` update with edit diff previews for approval.
+
+Additional `<muse_tool>` examples for workspace search and atomic multi-hunk edits:
+
+```xml
+<muse_tool name="search_files">{"pattern":"def main","path":".","glob":"*.py"}</muse_tool>
+<muse_tool name="edit_file">{"path":"app.py","edits":[{"old_text":"LIMIT = 1","new_text":"LIMIT = 2"},{"old_text":"DEBUG = True","new_text":"DEBUG = False"}]}</muse_tool>
+```
 
 ---
 
@@ -137,7 +171,7 @@ installation to prevent races.
 If you would rather use Python (or want to run from source), that path still works:
 
 ```bash
-uv tool install git+https://github.com/ana52070/museai-acp@v0.1.7
+uv tool install git+https://github.com/ana52070/museai-acp@v0.2.0
 ```
 
 Requires **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/). Either way,
@@ -165,7 +199,7 @@ The npm installer honours `npm_config_https_proxy` / `HTTPS_PROXY`, and
 `MUSEAI_ACP_RELEASE_BASE` lets you point it at a mirror instead of GitHub:
 
 ```bash
-MUSEAI_ACP_RELEASE_BASE=https://my-mirror.example/museai-acp/v0.1.7 npm install -g museai-acp
+MUSEAI_ACP_RELEASE_BASE=https://my-mirror.example/museai-acp/v0.2.0 npm install -g museai-acp
 ```
 
 The download resumes across dropped connections: a 40 MB body over an unreliable link is fetched in
@@ -282,10 +316,10 @@ The `--npx` form, now that the package is on npm:
 {
   "id": "museai-acp",
   "name": "museai-acp (muse.ai)",
-  "version": "0.1.7",
+  "version": "0.2.0",
   "distribution": {
     "npx": {
-      "package": "museai-acp@0.1.7",
+      "package": "museai-acp@0.2.0",
       "args": [],
       "env": {}
     }
@@ -293,7 +327,7 @@ The `--npx` form, now that the package is on npm:
 }
 ```
 
-It needs no Python and no checkout: Codeg runs `npm install -g museai-acp@0.1.7` itself, then uses
+It needs no Python and no checkout: Codeg runs `npm install -g museai-acp@0.2.0` itself, then uses
 the resulting launcher. The version is pinned inside `package` on purpose — a later breaking release
 cannot silently change what an existing config runs; bump it yourself to upgrade.
 
@@ -304,7 +338,7 @@ If you would rather use the local-form distribution, the default `uvx` output lo
   "id": "museai-acp",
   "name": "museai-acp (muse.ai)",
   "description": "ACP adapter for Meta muse.ai personal agents. …",
-  "version": "0.1.7",
+  "version": "0.2.0",
   "distribution": {
     "uvx": {
       "package": "/path/to/your/museai-acp",
@@ -368,10 +402,17 @@ Every setting is an environment variable, so it can be passed through a client's
 | `MUSEAI_WARM_POOL_IDLE_TTL_SEC` | `600` | Idle time before a warm thread is retired. |
 | `MUSEAI_WARM_POOL_READY_TIMEOUT_SEC` | `90` | How long a warm-up may take before it is abandoned. |
 | `MUSEAI_MIN_INTERVAL_MS` | `800` | Minimum gap between upstream requests (anti-throttle). |
-| `MUSEAI_MAX_TOOL_STEPS` | `12` | Tool calls allowed per turn, then the loop stops. |
-| `MUSEAI_READ_LIMIT_BYTES` | `65536` | Max bytes `read_file` returns. |
-| `MUSEAI_SHELL_OUTPUT_LIMIT` | `8000` | Max characters of combined shell output. |
-| `MUSEAI_SHELL_TIMEOUT_SEC` | `60` | Ceiling for `run_shell` timeouts. |
+| `MUSEAI_MAX_TOOL_ROUNDS` | `200` | 每次用户请求的工具批次硬上限，取值限制为 1–10000。 |
+| `MUSEAI_MAX_CALLS_PER_ROUND` | `12` | Max tool calls executed per tool batch (clamped to 1–32); overflow calls are deferred to subsequent batches. |
+| `MUSEAI_AUTO_NUDGE_LIMIT` | `2` | 非计划驱动分支的意图与工具后片段续推上限，取值 0–4，0 关闭；每次用户请求合计最多 4 次。 |
+| `MUSEAI_COMPLETION_PROBE_LIMIT` | `2` | 非 mock 上游短纯文本回复的隐藏完成确认探针上限，取值 0–4，0 关闭。 |
+| `MUSEAI_MAX_TOOL_STEPS` | `600` | 每次用户请求累计执行工具调用硬上限，取值限制为 1–100000；包括拒绝、失败和解析错误调用，内部计划及完成工具不计入。 |
+| `MUSEAI_MAX_IDLE_CONTINUES` | `3` | 连续无进展续推上限，最小为 0；工具执行或有效更新计划后清零。 |
+| `MUSEAI_CHECKPOINT_ROUNDS` | `20` | 检查点间隔，0 关闭。 |
+| `MUSEAI_PROTOCOL_REFRESH_ROUNDS` | `8` | 精简协议重新注入间隔，0 关闭；与检查点同轮触发时合并通知。 |
+| `MUSEAI_READ_LIMIT_BYTES` | `131072` | Byte limit for `read_file` (default 128 KiB, minimum 1024). |
+| `MUSEAI_SHELL_OUTPUT_LIMIT` | `8000` | Max characters of final merged `run_shell` output. |
+| `MUSEAI_SHELL_TIMEOUT_SEC` | `120` | Default timeout and per-call ceiling for `run_shell` (clamped to 1–600 seconds). |
 | `MUSEAI_LIST_MAX_DEPTH` | `3` | Ceiling for `list_files` depth. |
 | `MUSEAI_REPLY_TIMEOUT_SEC` | `240` | Longest wait for a completed muse.ai reply. |
 | `MUSEAI_FIRST_TOKEN_TIMEOUT_SEC` | `120` | Longest wait for *any* reply before giving up. |
@@ -401,14 +442,30 @@ silently ignores it. Without the handling above the symptom is misleading: `muse
 out, which looks like a server fault. The adapter now sets the proxy at the libcurl level, which is the
 only thing that actually reaches the WebSocket.
 
-### Slash commands
+### 上下文管理
+
+长任务默认在当前 thread 的累计发送与接收文本，加上下一条待发送消息超过 **240000 字符**时自动压缩。字符数包含系统提示词，是上下文用量的近似指标。`local_coding` 在工具执行结束、发送工具结果或续推消息前检查；`cloud_muse` 在新一轮对话发送前检查。
+
+压缩会向旧 thread 请求最多 6000 字符的交接摘要，再切换到新 thread，重新注入完整系统提示词、MCP 工具说明、`[CONTEXT HANDOFF]` 摘要、剩余计划及待发送消息。摘要回复不显示在聊天中，客户端只显示简短压缩提示。摘要请求失败或内容过短时，使用原始与最近请求、计划、成功编辑的文件路径和最近工具调用构建本地摘要。旧 thread 在后台删除；每轮最多压缩 3 次，达到上限后继续执行。
+
+| 配置项 | 默认值 | 作用 |
+| --- | --- | --- |
+| `MUSEAI_COMPACT_THRESHOLD_CHARS` | `240000` | 自动压缩阈值；`0` 关闭自动压缩，仍可手动 `/compact`。 |
+| `MUSEAI_MAX_TOOL_RESULT_CHARS` | `20000` | 单条工具结果发送上游前的字符上限，最小 `256`；保留首尾和截断提示，可用 `read_file` 行范围或 `search_files` 获取更多内容。 |
+
+本地 `history` 只保留最近 40 条记录。会话空闲时可执行 `/compact` 保留交接摘要并立即轮换，或执行 `/clear` 放弃上下文并清空计划、编辑路径与本地记录。`/status` 显示当前 thread 字符数、阈值、使用百分比和会话累计压缩次数。
+
+### 斜杠命令
 
 | Command | Effect |
 | :--- | :--- |
 | `/mode local_coding` \| `/mode cloud_muse` | Switch mode mid-session. |
-| `/status` | Mode, approval policy, warm-pool counters, login state, cwd. |
+| `/status` | Shows version, mode, approval policy, tool-batch and tool-call limits, shell timeout, warm-pool state, login state, and cwd. |
 | `/clear-pool` | Delete warm threads and rebuild the pool. |
-| `/help` | List commands. |
+| `/compact` | 立即压缩并轮换线程，显示压缩前字符数与摘要长度。 |
+| `/clear` | 清空上下文、计划及本地记录，切换新线程。 |
+| `/shells` | 列出本会话所有后台 shell 的命令、状态和运行时长。 |
+| `/help` | Lists slash commands and all local tools. |
 
 ---
 
@@ -416,9 +473,9 @@ only thing that actually reaches the WebSocket.
 
 * **Path sandbox.** Every path is `os.path.realpath`-resolved and must stay inside the session `cwd`. Both `../` traversal and symlinks pointing outside are rejected — the check happens *after* link resolution, so a link cannot be used to escape.
 * **Read-only command whitelist.** `cat`, `ls`, `dir`, `grep`, `find`, `git status`, `python --version` and friends are auto-approved in `ask` mode only after workspace path validation. Path arguments reject `../`, absolute paths, `~`, and symlinks resolving outside the workspace. `env` and `printenv` require manual approval in `ask` mode and are no longer auto-approved. Any command containing `|`, `;`, `&&`, `>`, `$()` or backticks is *never* auto-approved, so a whitelisted first word cannot be smuggled into a compound command.
-* **Approval before writes.** `edit_file` computes the unified diff and sends it as `session/request_permission` content *before* touching disk. Nothing is written until the user allows it.
+* **Approval before writes.** When approval is required, `edit_file` first previews the requested replacement hunks (shown hunk by hunk in order for multi-hunk edits). Once allowed, the tool validates all edits and writes atomically, then reports the full before-and-after file contents in the completed result.
 * **No credential exposure.** No cookie or token is ever read into a prompt, logged, or sent to a client. `--selftest` reports credential *presence*, never contents.
-* **Bounded blast radius.** Tool calls per turn are capped, shell output is truncated head-and-tail, child processes are killed as a tree on timeout or cancellation.
+* **Bounded blast radius.** Tool batches and cumulative tool calls per user request are capped, shell output is truncated head-and-tail, and child processes are killed as a tree on timeout or cancellation.
 
 ---
 
@@ -431,7 +488,7 @@ only thing that actually reaches the WebSocket.
 * **It can break at any time.** muse.ai may change its protocol or invalidate the approach. Nothing here is endorsed by Meta or muse.ai.
 * **Your quota, your responsibility.** Every prompt spends your own account's allowance.
 * **The sandbox protects your filesystem, not your account.** Path and command guards limit what the *model* can do locally. They do not make the upstream service trustworthy.
-* **`auto` approval means auto.** In that mode the model can write files and run commands without asking. Use it only in a scratch directory.
+* **`auto` approval means auto — with a global-install guardrail.** In that mode the model can write files and run commands without asking, except global environment mutations outside the workspace (such as global `pip install`, `uv pip install --system`, `npm install -g`, or `choco`/`winget`/`scoop install`), which still prompt for explicit confirmation. Use `auto` only in a scratch directory.
 
 If those constraints do not fit, use a supported provider instead.
 
@@ -466,7 +523,7 @@ src/museai_acp/
   transport.py     thin adapter over muse-cli's Noise gateway
   thread_pool.py   warm thread pool + guaranteed cleanup
   parser.py        streaming <muse_tool> parser
-  tools.py         the four tools + unified diff
+  tools.py         10 local tools + unified diff
   security.py      path sandbox, command whitelist, policy decisions
   prompts.py       local_coding / cloud_muse system prompts
   mock_gateway.py  offline upstream for tests and UI work
@@ -475,6 +532,48 @@ src/museai_acp/
 scripts/
   e2e_codeg_browser.py  executable form of the E2E report
 ```
+
+## 客户端 MCP 工具桥接
+
+`local_coding` 模式支持 ACP 客户端在 `session/new` 的 `mcpServers` 中传入的
+stdio、Streamable HTTP 和 SSE 服务。工具以 `mcp__<服务名>__<工具名>` 暴露给模型，
+例如 `<muse_tool name="mcp__codeg-mcp__get_session_info">{}</muse_tool>`。
+服务名中的特殊字符替换为 `_`，名称冲突按客户端顺序添加数字后缀。
+
+`ask` 自动放行声明 `readOnlyHint=true` 的工具，其余工具请求审批；
+`read_only` 只允许明确声明只读的工具，`auto` 自动放行全部工具。
+`/status` 显示连接状态、工具数和失败原因，关闭会话时清理连接与 stdio 子进程。
+`MUSEAI_MCP_CONNECT_TIMEOUT_SEC` 控制连接超时（默认 15 秒），调用超时与输出上限
+分别沿用 `MUSEAI_SHELL_TIMEOUT_SEC` 和 `MUSEAI_SHELL_OUTPUT_LIMIT`。
+`cloud_muse` 模式不注入 MCP 工具；ACP transport 类型暂不支持并记录警告。若客户端在 `session/new` 或 `session/load` 的 `_meta` 中传入数字形式的会话/对话 ID（如 `sessionId`），适配器会脱敏记录调试日志并在系统提示词的 `Session context` 中提供 `- Client session reference: <key>=<value>`。
+
+## 项目指令
+
+创建和恢复会话时读取 `~/.museai-acp/AGENTS.md`，随后按外层到内层的顺序加载各目录的
+`AGENTS.md`、`CLAUDE.md`、`MUSE.md`。向上最多 8 层，遇到 Git 根目录、用户主目录或文件系统根即停止。
+仅接受 UTF-8，单文件最多 16 KiB、文件内容合计最多 32 KiB，截断会标记，解码失败记录警告并跳过。
+两种模式均注入项目指令，线程轮换后重新注入；ACP `systemPrompt` 支持 `append` 文本指令，拒绝 `override`。
+`/memory` 查看文件路径和字节数，`/memory reload` 在下一条消息应用重新读取的指令，`/status` 显示文件列表。
+使用 `MUSEAI_PROJECT_INSTRUCTIONS=0` 关闭文件加载。
+
+## @文件上下文
+
+ACP `resource` 文本资源以 `<attached_file>` 内联，单项最多 64 KiB；`resource_link` 指向
+工作区内不超过 32 KiB 的 UTF-8 文本文件时也会内联，支持 Windows `file:///D:/...` 路径。
+路径边界沿用 `MUSEAI_ALLOW_OUTSIDE_CWD`。每次附件文本预算为 160 KiB，超出预算、过大或无法读取的文件
+保留引用并提示使用 `read_file`。二进制资源显示类型和字节数，图片与音频显示占位说明。
+
+## 会话恢复
+
+默认声明并实现 ACP `session/load` 与 `session/list`。客户端恢复会话时先收到用户、助手可见消息和计划回放，
+然后用新上游线程继续；首条消息包含完整系统提示词、重新加载的项目指令、交接摘要和最近对话。
+`/sessions` 显示当前目录最近 10 个已存会话；协议列表按更新时间倒序，每页 50 个，可按 cwd 筛选。
+
+会话以原子 JSON 写入；关闭会话保留记录，最近 60 条消息每条最多 8 KiB，旧文件超过 30 天或总数超过 200 时清理。
+Windows 默认目录为 `%LOCALAPPDATA%\museai-acp\sessions`，其他平台为
+`${XDG_STATE_HOME:-~/.local/state}/museai-acp/sessions`，可用 `MUSEAI_STATE_DIR` 覆盖。
+记录包含用户可见对话与任务状态，请按项目数据管理。
+设置 `MUSEAI_PERSIST_SESSIONS=0` 关闭持久化及 load/list 能力声明，使客户端准确识别可用功能。
 
 ## License
 

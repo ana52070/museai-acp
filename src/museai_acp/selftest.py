@@ -22,6 +22,7 @@ from pathlib import Path
 from . import __version__
 from .config import Config
 from .parser import TextEvent, ToolCall, ToolCallParser, ToolParseError
+from .prompts import auto_nudge_message, budget_wrapup_message, loop_breaker_note
 from .security import ApprovalMode, SandboxError, classify_command, resolve_in_workspace
 from .tools import make_unified_diff, truncate_middle
 
@@ -185,11 +186,36 @@ def _check_parser(report: Report) -> None:
          "a '<' that is not a tag is still text")
     )
 
+    # Harness recovery messages share this check to preserve the 11-check report.
+    nudge = auto_nudge_message()
+    retry_nudge = auto_nudge_message(3)
+    loop_note = loop_breaker_note("read_file", 4)
+    budget_note = budget_wrapup_message(2, 7)
+    exhausted_note = budget_wrapup_message(0, 0)
+    cases.extend([
+        ("auto nudge", "<muse_tool>" in nudge and "immediately" in nudge.lower()
+         and "final answer" in nudge.lower() and "3" in retry_nudge,
+         "an intention-only reply requests immediate tool calls or a final answer"),
+        ("loop breaker", loop_note.startswith("[HARNESS NOTICE]")
+         and "read_file" in loop_note and "4" in loop_note
+         and "different approach" in loop_note.lower(),
+         "repeated failures identify the tool and request a different approach"),
+        ("budget wrapup", budget_note.startswith("[HARNESS NOTICE]")
+         and "2 tool round(s)" in budget_note and "7 tool call(s)" in budget_note
+         and "verification" in budget_note.lower()
+         and "completed" in budget_note.lower() and "remaining" in budget_note.lower()
+         and "0 tool round(s)" in exhausted_note and "0 tool call(s)" in exhausted_note,
+         "remaining budgets request verification and a completion summary"),
+        ("ASCII harness messages", all(message.isascii() for message in (
+            nudge, retry_nudge, loop_note, budget_note, exhausted_note,
+        )), "harness messages are ASCII"),
+    ])
+
     failures = [name for name, passed, _ in cases if not passed]
     report.add(
         "stream_parser",
         not failures,
-        f"{len(cases)} parser cases passed" if not failures
+        f"{len(cases)} parser/harness cases passed" if not failures
         else f"failing cases: {', '.join(failures)}",
     )
 
