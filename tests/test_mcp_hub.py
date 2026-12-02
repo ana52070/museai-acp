@@ -304,3 +304,27 @@ async def test_remote_client_keeps_default_factory_and_recovers_invalid_proxy(mo
     async with factory() as client:
         assert client.trust_env is False and client.timeout.read == 300
     assert "trust_env=False" in caplog.text
+
+
+async def test_transport_hanging_on_open_is_bounded(tmp_path, monkeypatch):
+    """The in-SDK deadline starts after the transport opens; the outer backstop
+    must still bound session/new when opening itself never completes."""
+    import contextlib
+
+    import museai_acp.mcp_hub as module
+
+    @contextlib.asynccontextmanager
+    async def hanging_transport(_spec):
+        await asyncio.Event().wait()
+        yield None
+
+    hub = McpHub(cwd=str(tmp_path), connect_timeout=0.1)
+    monkeypatch.setattr(module, "_READY_GRACE_SEC", 0.2)
+    monkeypatch.setattr(hub, "_transport", hanging_transport)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    await asyncio.wait_for(hub.connect([server("stuck")]), 5)
+    assert loop.time() - started < 2
+    assert not hub.tools
+    assert "timed out" in hub.servers[0].error
+    await hub.aclose()

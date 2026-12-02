@@ -27,6 +27,7 @@ from mcp.shared._httpx_utils import (
 from .tools import ToolResult, truncate_middle
 
 log = logging.getLogger(__name__)
+_READY_GRACE_SEC = 10.0
 
 
 @dataclass(frozen=True)
@@ -115,7 +116,18 @@ class McpHub:
             raise
 
     async def _wait_ready(self, state: _Server) -> None:
-        await state.ready.wait()
+        # The in-SDK deadline (see _serve) only starts once the transport context is
+        # entered. Keep an outer backstop so a transport that hangs while opening
+        # (e.g. an SSE endpoint that never sends its endpoint event) cannot stall
+        # session/new for minutes.
+        try:
+            await asyncio.wait_for(state.ready.wait(), self.connect_timeout + _READY_GRACE_SEC)
+        except TimeoutError:
+            state.error = state.error or f"Connection timed out after {self.connect_timeout}s"
+            log.warning("MCP %s: %s", state.name, state.error)
+            if state.task is not None:
+                state.task.cancel()
+                await asyncio.gather(state.task, return_exceptions=True)
 
     def _transport(self, spec):
         if isinstance(spec, McpServerStdio):
