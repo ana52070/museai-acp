@@ -269,7 +269,8 @@ def test_proxy_still_rejects_private_ip_literals_and_local_hostnames(monkeypatch
 
 
 @pytest.mark.parametrize("sys_proxy", ["http://127.0.0.1:7890", None])
-def test_fake_ip_without_proxy_mentions_fake_ip_and_proxy(monkeypatch, sys_proxy):
+def test_fake_ip_hostname_is_treated_as_public(monkeypatch, sys_proxy):
+    """TUN/fake-ip: a DNS name resolving only into 198.18.0.0/15 is not an internal host."""
     import museai_acp.web as module
 
     _clear_proxy_env(monkeypatch)
@@ -279,16 +280,11 @@ def test_fake_ip_without_proxy_mentions_fake_ip_and_proxy(monkeypatch, sys_proxy
     ])
 
     info = inspect_url("https://example.com/a")
-    assert info.private and info.fake_ip and not info.via_proxy
+    assert info.fake_ip and not info.private and not info.via_proxy
     assert info.proxy_detected is (sys_proxy is not None)
-    result = web_fetch("https://example.com/a")
-    assert not result.ok
-    assert "fake-ip" in result.output.lower()
-    assert "proxy" in result.output.lower()
-    assert "198.18.0.0/15" in result.output
 
 
-def test_fake_ip_when_bypassed_by_no_proxy_mentions_fake_ip_and_proxy(monkeypatch):
+def test_fake_ip_hostname_bypassed_by_no_proxy_is_public(monkeypatch):
     _clear_proxy_env(monkeypatch)
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:11451")
     monkeypatch.setenv("NO_PROXY", "example.com")
@@ -297,8 +293,15 @@ def test_fake_ip_when_bypassed_by_no_proxy_mentions_fake_ip_and_proxy(monkeypatc
     ])
 
     info = inspect_url("http://example.com/a")
-    assert info.private and info.fake_ip and info.proxy_detected and not info.via_proxy
-    result = web_fetch("http://example.com/a")
-    assert not result.ok
-    assert "fake-ip" in result.output.lower()
-    assert "NO_PROXY" in result.output
+    assert info.fake_ip and not info.private and not info.via_proxy
+
+
+def test_mixed_fake_ip_and_private_resolution_stays_private(monkeypatch):
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.1.192", 80)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 80)),
+    ])
+
+    info = inspect_url("http://example.com/a")
+    assert info.private and not info.fake_ip

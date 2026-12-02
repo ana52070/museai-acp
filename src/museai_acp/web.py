@@ -135,11 +135,14 @@ def inspect_url(url: str) -> UrlInfo:
     if not addresses:
         raise ValueError(f"no addresses resolved for {host}")
     ip_objs = [ipaddress.ip_address(address) for address in addresses]
-    private = any(not ip_obj.is_global for ip_obj in ip_objs)
     fake_ip = bool(ip_objs) and all(
         isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _FAKE_IP_NETWORK
         for ip_obj in ip_objs
     )
+    # A DNS name that resolves only into the RFC 2544 benchmark range is a TUN/fake-ip
+    # proxy artefact, not an internal service: the proxy forwards to the real public
+    # target. IP literals in that range are still treated as private above.
+    private = not fake_ip and any(not ip_obj.is_global for ip_obj in ip_objs)
     proxy_detected = _has_system_or_env_proxy(proxies) if fake_ip else False
     return UrlInfo(
         str(normalized),

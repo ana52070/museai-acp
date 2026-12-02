@@ -103,8 +103,9 @@ async def test_web_gate_fake_ip_proxy_policy(tmp_path, monkeypatch):
         for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy"):
             monkeypatch.delenv(key, raising=False)
 
+        # TUN/fake-ip without proxy env vars: hostname resolving into 198.18/15 is allowed.
         approved, reason = await agent._gate(session, call("web_fetch", url="https://example.com/a"), "id", "fetch")
-        assert not approved and "fake-ip" in reason.lower() and "proxy" in reason.lower()
+        assert approved and reason == ""
 
         monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:11451")
         monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,::1,[::1]")
