@@ -37,8 +37,10 @@ from .compaction import (
     HISTORY_LIMIT,
     MAX_COMPACTIONS_PER_TURN,
     MIN_SUMMARY_CHARS,
+    clamp_utf8,
     clean_summary,
     fallback_summary,
+    fit_results_to_bytes,
     handoff_message,
     restored_summary,
     truncate_tool_result,
@@ -813,6 +815,10 @@ class MuseAIAgent(Agent):
         threshold = self._config.compact_threshold_chars
         if not threshold or session.thread_chars + len(pending) <= threshold:
             return
+        if session.thread_chars < threshold // 2:
+            # The thread is still short; a big pending message alone is handled by the
+            # per-message size limits, and rotating now would only discard context.
+            return
         if session.turn_compactions >= MAX_COMPACTIONS_PER_TURN:
             log.warning("per-turn compaction limit reached for %s; continuing", session.session_id)
             return
@@ -1027,10 +1033,10 @@ class MuseAIAgent(Agent):
                     budget_wrapup_message(remaining_rounds, remaining_steps)
                 )
 
-            pending = tool_result_message([
+            pending = tool_result_message(fit_results_to_bytes([
                 truncate_tool_result(result, self._config.max_tool_result_chars)
                 for result in results
-            ])
+            ], self._config.max_tool_batch_bytes))
             checkpoint = bool(self._config.checkpoint_rounds and
                               session.tool_rounds % self._config.checkpoint_rounds == 0)
             refresh = bool(self._config.protocol_refresh_rounds and
@@ -1112,6 +1118,16 @@ class MuseAIAgent(Agent):
                 raise Cancelled()
             text = session.context_handoff + text
             prompt_text = self._with_system_context(session, text)
+            limit = self._config.max_upstream_message_bytes
+            if len(prompt_text.encode("utf-8")) > limit:
+                # Hard transport limit (Noise frames are <= 65535 bytes): shrink the
+                # variable part rather than fail the whole turn.
+                prefix = prompt_text[: len(prompt_text) - len(text)]
+                log.warning("upstream message exceeds %d bytes; truncating", limit)
+                prompt_text = prefix + clamp_utf8(
+                    text, max(1024, limit - len(prefix.encode("utf-8"))),
+                    "\n[truncated by the adapter to fit the muse.ai message size limit]",
+                )
             session.context_handoff = ""
             session.thread_chars += len(prompt_text)
             for attempt in range(4):

@@ -422,3 +422,55 @@ def test_context_config_environment(monkeypatch):
     config = load_config()
     assert config.compact_threshold_chars == 0
     assert config.max_tool_result_chars == 900
+
+
+def test_fit_results_to_bytes_shares_budget_fairly():
+    from museai_acp.compaction import fit_results_to_bytes
+
+    small = "[OK] small"
+    big = ["[OK] " + "中" * 20000, "[OK] " + "x" * 50000]
+    out = fit_results_to_bytes([small, *big], 30000)
+    assert out[0] == small
+    assert sum(len(r.encode("utf-8")) for r in out) <= 30000
+    assert all("per-message size budget" in r for r in out[1:])
+
+
+def test_fit_results_to_bytes_keeps_small_batches():
+    from museai_acp.compaction import fit_results_to_bytes
+
+    batch = ["[OK] a", "[OK] b"]
+    assert fit_results_to_bytes(batch, 1000) == batch
+
+
+def test_clamp_utf8_respects_byte_limit():
+    from museai_acp.compaction import clamp_utf8
+
+    text = "开头" + "汉" * 30000 + "结尾"
+    out = clamp_utf8(text, 6000, "\n[cut]")
+    assert len(out.encode("utf-8")) <= 6000
+    assert out.startswith("开头") and out.endswith("[cut]")
+
+
+async def test_huge_tool_batch_fits_transport_limit_without_needless_compaction(setup_agent, tmp_path):
+    """Real-model regression: 20 reads in one batch overflowed the 64 KiB Noise frame."""
+    agent, upstream, session, _ = setup_agent
+    agent._config.compact_threshold_chars = 60000
+    calls = []
+    for i in range(20):
+        (tmp_path / f"m{i}.py").write_text(f"# module {i}\n" + "中文注释 code line\n" * 600, encoding="utf-8")
+        calls.append(tool("read_file", path=f"m{i}.py"))
+    upstream.replies = ["".join(calls), "迁移完成。"]
+    await ask(agent, session, "读取全部模块")
+    sizes = [len(text.encode("utf-8")) for _, text in upstream.messages]
+    assert max(sizes) <= agent._config.max_upstream_message_bytes
+    assert "per-message size budget" in upstream.messages[1][1]
+    assert session.compactions == 0
+    assert all("[HANDOFF SUMMARY REQUEST]" not in text for _, text in upstream.messages)
+
+
+async def test_oversized_message_is_clamped_at_send(setup_agent):
+    agent, upstream, session, _ = setup_agent
+    upstream.replies = ["好的。"]
+    await ask(agent, session, "长输入 " + "汉" * 40000)
+    assert len(upstream.messages[0][1].encode("utf-8")) <= agent._config.max_upstream_message_bytes
+    assert "message size limit" in upstream.messages[0][1]

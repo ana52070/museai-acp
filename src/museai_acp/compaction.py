@@ -67,3 +67,58 @@ def truncate_tool_result(text: str, limit: int) -> str:
         "use read_file with start_line/end_line or search_files to retrieve more.]"
     )
     return truncate_middle(text, max(64, limit - len(note))) + note
+
+
+_BATCH_NOTE = (
+    "\n[truncated: this batch of tool results exceeded the per-message size budget "
+    "of the muse.ai transport; request fewer or smaller results at once (e.g. "
+    "read_file with start_line/end_line) to see the rest.]"
+)
+
+
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def clamp_utf8(text: str, max_bytes: int, note: str = "") -> str:
+    """Middle-truncate ``text`` so that ``text + note`` fits in ``max_bytes`` UTF-8 bytes."""
+    if _utf8_len(text) <= max_bytes:
+        return text
+    budget = max(0, max_bytes - _utf8_len(note))
+    chars = len(text)
+    while chars > 0:
+        # Scale by the observed bytes-per-char ratio, then tighten until it fits.
+        chars = min(chars - 1, int(chars * budget / max(1, _utf8_len(truncate_middle(text, chars)))))
+        candidate = truncate_middle(text, max(chars, 0))
+        if _utf8_len(candidate) <= budget:
+            return candidate + note
+    return note[: max(0, max_bytes)]
+
+
+def fit_results_to_bytes(results: list[str], budget_bytes: int) -> list[str]:
+    """Share ``budget_bytes`` fairly across one batch of tool results.
+
+    Small results stay intact; only the ones larger than their fair share are
+    truncated, so a single huge read cannot starve the rest of the batch.
+    """
+    sizes = [_utf8_len(r) for r in results]
+    if sum(sizes) <= budget_bytes or not results:
+        return list(results)
+    remaining_budget = budget_bytes
+    remaining = sorted(range(len(results)), key=lambda i: sizes[i])
+    shares: dict[int, int] = {}
+    while remaining:
+        share = remaining_budget // len(remaining)
+        index = remaining[0]
+        if sizes[index] <= share:
+            shares[index] = sizes[index]
+            remaining_budget -= sizes[index]
+            remaining.pop(0)
+            continue
+        for index in remaining:
+            shares[index] = share
+        break
+    return [
+        result if sizes[i] <= shares[i] else clamp_utf8(result, shares[i], _BATCH_NOTE)
+        for i, result in enumerate(results)
+    ]

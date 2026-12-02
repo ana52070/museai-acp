@@ -100,6 +100,8 @@ class Config:
     checkpoint_rounds: int = 20
     protocol_refresh_rounds: int = 8
     max_tool_result_chars: int = 20000
+    max_tool_batch_bytes: int = 32000
+    max_upstream_message_bytes: int = 60000
     compact_threshold_chars: int = 240000
     read_limit_bytes: int = DEFAULT_READ_LIMIT_BYTES
     shell_output_limit: int = DEFAULT_SHELL_OUTPUT_LIMIT
@@ -185,6 +187,8 @@ def load_config() -> Config:
         checkpoint_rounds=_env_int("MUSEAI_CHECKPOINT_ROUNDS", 20, minimum=0),
         protocol_refresh_rounds=_env_int("MUSEAI_PROTOCOL_REFRESH_ROUNDS", 8, minimum=0),
         max_tool_result_chars=_env_int("MUSEAI_MAX_TOOL_RESULT_CHARS", 20000, minimum=256),
+        max_tool_batch_bytes=_env_int("MUSEAI_MAX_TOOL_BATCH_BYTES", 32000, minimum=4096, maximum=60000),
+        max_upstream_message_bytes=_env_int("MUSEAI_MAX_UPSTREAM_MESSAGE_BYTES", 60000, minimum=8192, maximum=65000),
         compact_threshold_chars=_env_int("MUSEAI_COMPACT_THRESHOLD_CHARS", 240000, minimum=0),
         read_limit_bytes=_env_int(
             "MUSEAI_READ_LIMIT_BYTES", DEFAULT_READ_LIMIT_BYTES, minimum=1024
