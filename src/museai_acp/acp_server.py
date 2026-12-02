@@ -1281,6 +1281,14 @@ def _should_auto_nudge(reply: str) -> bool:
     ):
         return True
 
+    # Colloquial 看 is ambiguous without an explicit action marker.
+    if re.match(
+        r"^(?:(?:我\s*)?(?:首先|接下来|然后|现在|正在|准备|先)"
+        r"|我(?:会|将|要))\s*看(?!来|似|起|过|到|法)",
+        text,
+    ):
+        return True
+
     # Preserve the existing continuation and punctuation test cases without
     # treating every colon or ellipsis as an intention.
     return (

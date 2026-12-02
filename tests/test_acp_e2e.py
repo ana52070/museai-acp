@@ -1094,6 +1094,8 @@ def test_auto_nudge_chinese_action_forms(verb):
         "接下来修复配置。",
         "现在运行测试。",
         "准备检查相关文件。",
+        "先看看当前配置。",
+        "我会看一下本机日志。",
     ],
 )
 def test_auto_nudge_observed_early_stops_and_sequencing(reply):
@@ -1188,6 +1190,7 @@ def test_auto_nudge_completion_question_and_fact_guards(reply):
 @pytest.mark.parametrize(
     "reply",
     [
+        "先看本机 Clash Verge 的配置位置和当前 profile。",
         "Reproducing the failures first, then inspecting the code.",
         (
             "Fixing the two failures and adding the summary command"
@@ -1200,7 +1203,7 @@ def test_auto_nudge_completion_question_and_fact_guards(reply):
         ),
     ],
 )
-async def test_auto_nudge_english_early_stop_executes_real_tool(
+async def test_auto_nudge_observed_early_stop_executes_real_tool(
     agent_setup, tmp_path, reply,
 ):
     from museai_acp.prompts import auto_nudge_message
@@ -1240,6 +1243,9 @@ async def test_auto_nudge_english_early_stop_executes_real_tool(
         "I fixed the bug; next I will inspect the logs.",
         "Inspect the files? Then run the tests.",
         "Running tests is useful.",
+        "看来配置已经生效。",
+        "我看过本机配置。",
+        "先看一下配置吗？",
         "The answer is:",
         "已修复问题，接下来检查文档。",
     ],
