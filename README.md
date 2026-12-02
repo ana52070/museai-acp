@@ -259,9 +259,9 @@ museai-acp print-codeg-config --mock    # 离线模拟，无需账号
 {
   "id": "museai-acp",
   "name": "museai-acp (muse.ai)",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "distribution": {
-    "npx": { "package": "museai-acp@0.2.0", "args": [], "env": {} }
+    "npx": { "package": "museai-acp@0.2.1", "args": [], "env": {} }
   }
 }
 ```
@@ -467,7 +467,7 @@ uv run museai-acp --selftest
 uv run python scripts/e2e_codeg_browser.py   # 离线 E2E 回放，无需账号
 ```
 
-其他安装方式：`uv tool install git+https://github.com/ana52070/museai-acp@v0.2.0`（需要 Python 3.11+）。
+其他安装方式：`uv tool install git+https://github.com/ana52070/museai-acp@v0.2.1`（需要 Python 3.11+）。
 预编译二进制覆盖 Windows x64、macOS Intel、macOS Apple Silicon 和 Linux x64。
 
 <details>

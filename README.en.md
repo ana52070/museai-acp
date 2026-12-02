@@ -263,9 +263,9 @@ box when editing an existing agent). The npm form:
 {
   "id": "museai-acp",
   "name": "museai-acp (muse.ai)",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "distribution": {
-    "npx": { "package": "museai-acp@0.2.0", "args": [], "env": {} }
+    "npx": { "package": "museai-acp@0.2.1", "args": [], "env": {} }
   }
 }
 ```
@@ -483,7 +483,7 @@ uv run museai-acp --selftest
 uv run python scripts/e2e_codeg_browser.py   # offline E2E replay, no account needed
 ```
 
-Alternative installs: `uv tool install git+https://github.com/ana52070/museai-acp@v0.2.0` (Python 3.11+).
+Alternative installs: `uv tool install git+https://github.com/ana52070/museai-acp@v0.2.1` (Python 3.11+).
 Prebuilt binaries are published for Windows x64, macOS Intel, macOS Apple Silicon and Linux x64.
 
 <details>
