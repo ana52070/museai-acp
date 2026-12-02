@@ -45,9 +45,9 @@ Three approval policies:
 | `edit_file` | Applies exact text replacements and supports an `edits` array for atomic multi-hunk edits in one file; whole-file replacement requires an explicit `overwrite=true`. |
 | `run_shell` | Runs commands inside the workspace (default timeout 120 s) and streams output snapshots to the tool card while running. |
 
-Within a single user request, the adapter defaults to at most 30 tool batches and 80 cumulative tool calls, executing at most the first 12 calls per batch. Any calls beyond the per-batch cap are not executed; the model is notified to continue with them in a subsequent batch. When approaching either the batch or cumulative call budget, the adapter prompts the model to summarize completed and remaining items.
+一次用户请求默认最多执行 200 批工具调用、累计处理 600 个执行工具调用；每批最多处理前 12 个调用。`update_plan` 和 `task_done` 不占累计调用预算，也不需要审批。超出单批上限的调用留待后续批次；接近硬上限时提醒模型完成验证并整理结果。每 20 批发送检查点，要求先更新计划再继续；每 8 批重新注入精简工具协议，提醒中包含本会话 MCP 工具名。
 
-In `local_coding` mode, when the model sends a reply of at most 260 characters and up to three lines indicating upcoming action without emitting a tool call, the adapter automatically sends a continue nudge. Detection covers Chinese and English sentence-initial action verbs, English gerunds, and action-sequence expressions such as first/then, 先/然后, and 先/再. Questions, completion claims, and ordinary factual replies are filtered out; a colon or ellipsis alone does not trigger a nudge. Up to 2 consecutive nudges are allowed by default and the consecutive counter resets after a real tool execution, with a hard cap of 4 total auto-nudges per user request. Once exhausted, the adapter shows the manual `continue` retry hint.
+`local_coding` 的多步骤任务先用 `update_plan` 建立计划，每完成一项更新进度。计划跨同一会话的用户请求保留；新请求与旧计划无关时，先用 `update_plan` 清空（`items: []`）或替换计划，清空时客户端收到空计划更新。创建计划后，应完成全部计划项，或用 `task_done` 如实列出 `remaining` 并输出最终摘要。仅当计划仍有未完成项且本次请求已执行工具或有效更新计划时，适配器才要求继续执行；遇到向用户提问则等待回答。默认连续无进展续推最多 3 次，真实执行工具或有效更新计划后清零，耗尽后显示手动发送 `continue` 的提示。其余情况保留原来的意图与工具后片段识别：默认连续 nudge 最多 2 次、每次用户请求合计最多 4 次。没有未完成计划时，工具后的完整最终答案直接结束，`task_done` 可选；本次请求未用工具的完整回答也不会被旧计划触发续推。内置离线 mock 跳过意图与片段重试；`cloud_muse` 继续透传。
 
 Like file reads, `search_files` is auto-approved inside the path sandbox under both `ask` and `read_only` policies. For multi-hunk edits, the approval dialog previews each requested hunk in order, and the completed result reports the full before-and-after file contents.
 
@@ -391,10 +391,13 @@ Every setting is an environment variable, so it can be passed through a client's
 | `MUSEAI_WARM_POOL_IDLE_TTL_SEC` | `600` | Idle time before a warm thread is retired. |
 | `MUSEAI_WARM_POOL_READY_TIMEOUT_SEC` | `90` | How long a warm-up may take before it is abandoned. |
 | `MUSEAI_MIN_INTERVAL_MS` | `800` | Minimum gap between upstream requests (anti-throttle). |
-| `MUSEAI_MAX_TOOL_ROUNDS` | `30` | Tool-batch budget per user request (clamped to 1–120). |
+| `MUSEAI_MAX_TOOL_ROUNDS` | `200` | 每次用户请求的工具批次硬上限，取值限制为 1–10000。 |
 | `MUSEAI_MAX_CALLS_PER_ROUND` | `12` | Max tool calls executed per tool batch (clamped to 1–32); overflow calls are deferred to subsequent batches. |
-| `MUSEAI_AUTO_NUDGE_LIMIT` | `2` | Consecutive auto-nudge limit (clamped to 0–4; `0` disables). Resets after a real tool execution; hard cap of 4 total auto-nudges per user request. |
-| `MUSEAI_MAX_TOOL_STEPS` | `80` | Cumulative tool calls processed per user request (clamped to 1–240), including denied, failed, and parse-error calls. |
+| `MUSEAI_AUTO_NUDGE_LIMIT` | `2` | 非计划驱动分支的意图与工具后片段续推上限，取值 0–4，0 关闭；每次用户请求合计最多 4 次。 |
+| `MUSEAI_MAX_TOOL_STEPS` | `600` | 每次用户请求累计执行工具调用硬上限，取值限制为 1–100000；包括拒绝、失败和解析错误调用，内部计划及完成工具不计入。 |
+| `MUSEAI_MAX_IDLE_CONTINUES` | `3` | 连续无进展续推上限，最小为 0；工具执行或有效更新计划后清零。 |
+| `MUSEAI_CHECKPOINT_ROUNDS` | `20` | 检查点间隔，0 关闭。 |
+| `MUSEAI_PROTOCOL_REFRESH_ROUNDS` | `8` | 精简协议重新注入间隔，0 关闭；与检查点同轮触发时合并通知。 |
 | `MUSEAI_READ_LIMIT_BYTES` | `131072` | Byte limit for `read_file` (default 128 KiB, minimum 1024). |
 | `MUSEAI_SHELL_OUTPUT_LIMIT` | `8000` | Max characters of final merged `run_shell` output. |
 | `MUSEAI_SHELL_TIMEOUT_SEC` | `120` | Default timeout and per-call ceiling for `run_shell` (clamped to 1–600 seconds). |
@@ -501,6 +504,20 @@ src/museai_acp/
 scripts/
   e2e_codeg_browser.py  executable form of the E2E report
 ```
+
+## 客户端 MCP 工具桥接
+
+`local_coding` 模式支持 ACP 客户端在 `session/new` 的 `mcpServers` 中传入的
+stdio、Streamable HTTP 和 SSE 服务。工具以 `mcp__<服务名>__<工具名>` 暴露给模型，
+例如 `<muse_tool name="mcp__codeg-mcp__get_session_info">{}</muse_tool>`。
+服务名中的特殊字符替换为 `_`，名称冲突按客户端顺序添加数字后缀。
+
+`ask` 自动放行声明 `readOnlyHint=true` 的工具，其余工具请求审批；
+`read_only` 只允许明确声明只读的工具，`auto` 自动放行全部工具。
+`/status` 显示连接状态、工具数和失败原因，关闭会话时清理连接与 stdio 子进程。
+`MUSEAI_MCP_CONNECT_TIMEOUT_SEC` 控制连接超时（默认 15 秒），调用超时与输出上限
+分别沿用 `MUSEAI_SHELL_TIMEOUT_SEC` 和 `MUSEAI_SHELL_OUTPUT_LIMIT`。
+`cloud_muse` 模式不注入 MCP 工具；ACP transport 类型暂不支持并记录警告。
 
 ## License
 

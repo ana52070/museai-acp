@@ -805,7 +805,7 @@ def test_shell_callback_failure_is_ignored(workspace: Path):
 
 
 def test_harness_defaults_and_env(monkeypatch):
-    fields = {"max_tool_rounds": (30, 1, 120), "max_tool_steps": (80, 1, 240),
+    fields = {"max_tool_rounds": (200, 1, 10000), "max_tool_steps": (600, 1, 100000),
               "max_calls_per_round": (12, 1, 32), "shell_timeout_sec": (120, 1, 600),
               "auto_nudge_limit": (2, 0, 4)}
     for name in (*fields, "read_limit_bytes"):
@@ -814,7 +814,7 @@ def test_harness_defaults_and_env(monkeypatch):
     for name, (default, minimum, maximum) in fields.items():
         assert getattr(defaults, name) == getattr(load_config(), name) == default
         key = "MUSEAI_" + name.upper()
-        for raw, expected in [("3", 3), ("-10", minimum), ("9999", maximum), ("bad", default)]:
+        for raw, expected in [("3", 3), ("-10", minimum), ("999999", maximum), ("bad", default)]:
             monkeypatch.setenv(key, raw)
             assert getattr(load_config(), name) == expected
         monkeypatch.delenv(key)

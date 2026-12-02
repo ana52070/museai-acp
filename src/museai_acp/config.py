@@ -19,10 +19,10 @@ from pathlib import Path
 DEFAULT_WARM_POOL_SIZE = 1
 MAX_WARM_POOL_SIZE = 2
 DEFAULT_MIN_INTERVAL_MS = 800
-DEFAULT_MAX_TOOL_ROUNDS = 30
+DEFAULT_MAX_TOOL_ROUNDS = 200
 DEFAULT_MAX_CALLS_PER_ROUND = 12
 DEFAULT_AUTO_NUDGE_LIMIT = 2
-DEFAULT_MAX_TOOL_STEPS = 80
+DEFAULT_MAX_TOOL_STEPS = 600
 DEFAULT_READ_LIMIT_BYTES = 128 * 1024
 DEFAULT_SHELL_OUTPUT_LIMIT = 8000
 DEFAULT_SHELL_TIMEOUT_SEC = 120
@@ -92,9 +92,13 @@ class Config:
     max_calls_per_round: int = DEFAULT_MAX_CALLS_PER_ROUND
     auto_nudge_limit: int = DEFAULT_AUTO_NUDGE_LIMIT
     max_tool_steps: int = DEFAULT_MAX_TOOL_STEPS
+    max_idle_continues: int = 3
+    checkpoint_rounds: int = 20
+    protocol_refresh_rounds: int = 8
     read_limit_bytes: int = DEFAULT_READ_LIMIT_BYTES
     shell_output_limit: int = DEFAULT_SHELL_OUTPUT_LIMIT
     shell_timeout_sec: int = DEFAULT_SHELL_TIMEOUT_SEC
+    mcp_connect_timeout_sec: int = 15
     list_max_depth: int = DEFAULT_LIST_MAX_DEPTH
 
     # --- reply handling ---
@@ -153,7 +157,7 @@ def load_config() -> Config:
         warm_pool_ready_timeout_sec=_env_float("MUSEAI_WARM_POOL_READY_TIMEOUT_SEC", 90.0),
         min_interval_ms=_env_int("MUSEAI_MIN_INTERVAL_MS", DEFAULT_MIN_INTERVAL_MS, minimum=0),
         max_tool_rounds=_env_int(
-            "MUSEAI_MAX_TOOL_ROUNDS", DEFAULT_MAX_TOOL_ROUNDS, minimum=1, maximum=120
+            "MUSEAI_MAX_TOOL_ROUNDS", DEFAULT_MAX_TOOL_ROUNDS, minimum=1, maximum=10000
         ),
         max_calls_per_round=_env_int(
             "MUSEAI_MAX_CALLS_PER_ROUND", DEFAULT_MAX_CALLS_PER_ROUND, minimum=1, maximum=32
@@ -162,8 +166,11 @@ def load_config() -> Config:
             "MUSEAI_AUTO_NUDGE_LIMIT", DEFAULT_AUTO_NUDGE_LIMIT, minimum=0, maximum=4
         ),
         max_tool_steps=_env_int(
-            "MUSEAI_MAX_TOOL_STEPS", DEFAULT_MAX_TOOL_STEPS, minimum=1, maximum=240
+            "MUSEAI_MAX_TOOL_STEPS", DEFAULT_MAX_TOOL_STEPS, minimum=1, maximum=100000
         ),
+        max_idle_continues=_env_int("MUSEAI_MAX_IDLE_CONTINUES", 3, minimum=0),
+        checkpoint_rounds=_env_int("MUSEAI_CHECKPOINT_ROUNDS", 20, minimum=0),
+        protocol_refresh_rounds=_env_int("MUSEAI_PROTOCOL_REFRESH_ROUNDS", 8, minimum=0),
         read_limit_bytes=_env_int(
             "MUSEAI_READ_LIMIT_BYTES", DEFAULT_READ_LIMIT_BYTES, minimum=1024
         ),
@@ -172,6 +179,9 @@ def load_config() -> Config:
         ),
         shell_timeout_sec=_env_int(
             "MUSEAI_SHELL_TIMEOUT_SEC", DEFAULT_SHELL_TIMEOUT_SEC, minimum=1, maximum=600
+        ),
+        mcp_connect_timeout_sec=_env_int(
+            "MUSEAI_MCP_CONNECT_TIMEOUT_SEC", 15, minimum=1, maximum=120
         ),
         list_max_depth=_env_int(
             "MUSEAI_LIST_MAX_DEPTH", DEFAULT_LIST_MAX_DEPTH, minimum=1, maximum=10

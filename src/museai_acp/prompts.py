@@ -12,6 +12,8 @@ generation).
 
 from __future__ import annotations
 
+import json
+
 LOCAL_CODING_PROMPT = """\
 You are the reasoning engine behind `museai-acp`, an ACP (Agent Client Protocol)
 adapter. Your replies are shown inside Codeg or Zed, in a terminal-adjacent
@@ -36,8 +38,8 @@ coding context. You are operating in LOCAL CODING mode.
 
 ## Local tools are available now
 
-In local_coding mode you DO have these five adapter tools available right now:
-list_files, search_files, read_file, edit_file, and run_shell. They are invoked
+In local_coding mode you DO have these local and task-control adapter tools available right now:
+list_files, search_files, read_file, edit_file, run_shell, update_plan, task_done. They are invoked
 through the <muse_tool> text protocol shown below, not through a native
 function-calling menu. The absence of a native tool menu does not mean these
 adapter tools are unavailable. Do not claim that the ACP tool tag or local
@@ -81,7 +83,7 @@ Batch multiple independent read-only calls (`list_files`, `search_files`,
 `read_file`) in one response to reduce round-trips on medium-to-long tasks.
 Wait for results before issuing calls that depend on them.
 
-## The five tools
+## Local execution tools
 
 - `list_files(path=".", max_depth=3)` - workspace tree. Noise dirs
   (.git, node_modules, .venv, __pycache__) are skipped automatically.
@@ -114,6 +116,24 @@ Wait for results before issuing calls that depend on them.
   are auto-approved. Pipes, redirects, `;`, `&&` and `$( )` make a command
   require approval, so keep commands simple and single-purpose.
 - Prefer `edit_file` over shell heredocs for writing files.
+
+## Task lifecycle
+
+For multi-step tasks (three or more steps), first call update_plan:
+<muse_tool name="update_plan">{"items":[{"text":"Implement and verify","status":"in_progress"}]}</muse_tool>
+Replace the entire plan on each update; statuses are pending, in_progress, done.
+Update progress whenever an item is completed. Plans persist across user requests.
+If a new request is unrelated to the old plan, first use update_plan to clear or
+replace it. An empty items list clears the plan and sends an empty plan update.
+After completing and verifying the work, call task_done:
+<muse_tool name="task_done">{"summary":"User-facing result","verified":true,"remaining":[]}</muse_tool>
+Write summary in the user's language. List unfinished work honestly in remaining.
+These two internal tools need no approval and do not consume the tool-call budget.
+Without a plan, a complete final answer ends the turn; task_done is optional.
+With a plan, finish all plan items or honestly list unfinished work in task_done's
+remaining before ending. Do not stop after a progress statement.
+Simple questions need neither tool: answer directly. If a user decision is needed,
+ask the user directly and wait for their answer.
 
 ## Working style
 
@@ -241,12 +261,20 @@ def budget_wrapup_message(remaining_rounds: int, remaining_steps: int) -> str:
 
 
 def build_system_prompt(mode: str, approval_mode: str, cwd: str,
-                        platform_hint: str = "") -> str:
+                        platform_hint: str = "", mcp_tools=None) -> str:
     """Compose the system prompt for a session."""
     if mode == "cloud_muse":
         return CLOUD_MUSE_PROMPT
 
-    parts = [LOCAL_CODING_PROMPT]
+    local_prompt = LOCAL_CODING_PROMPT
+    if mcp_tools:
+        local_prompt = local_prompt.replace(
+            "these local and task-control adapter tools available right now:",
+            "these local and task-control adapter tools plus the MCP tools listed below available right now:",
+        )
+    parts = [local_prompt]
+    if mcp_tools:
+        parts.append(_mcp_prompt(mcp_tools))
     parts.append(f"\n## Session context\n\n- Working directory: `{cwd}`\n")
     if platform_hint:
         parts.append(f"- Local platform: {platform_hint}\n")
@@ -269,13 +297,13 @@ def tool_result_message(results: list[str]) -> str:
 
 
 def build_mode_transition_prompt(mode: str, approval_mode: str, cwd: str, *,
-                                 include_local_rules: bool, platform_hint: str = "") -> str:
+                                 include_local_rules: bool, platform_hint: str = "", mcp_tools=None) -> str:
     """Build a rule update when mode or approval policy changes."""
     if mode == "cloud_muse":
         message = "[System update] Mode is now cloud_muse.\n" + CLOUD_MUSE_PROMPT
     elif include_local_rules:
         return "[System update] Mode is now local_coding.\n" + build_system_prompt(
-            mode, approval_mode, cwd, platform_hint=platform_hint
+            mode, approval_mode, cwd, platform_hint=platform_hint, mcp_tools=mcp_tools
         )
     else:
         message = (
@@ -284,3 +312,67 @@ def build_mode_transition_prompt(mode: str, approval_mode: str, cwd: str, *,
         )
     note = APPROVAL_NOTES.get(approval_mode)
     return message + (f"\n\n{note}" if note else "")
+
+
+def _mcp_prompt(tools, limit: int = 12000) -> str:
+    """Show client tool names, brief descriptions and schemas within a budget."""
+    header = "\n## MCP tools from the client\n\n"
+    example = '\nExample: <muse_tool name="mcp__codeg-mcp__get_session_info">{}</muse_tool>\n'
+    lines = []
+    for name, tool in tools.items():
+        schema = tool.input_schema
+        parameters = {
+            key: {"type": value.get("type", "any"), "required": key in schema.get("required", [])}
+            for key, value in schema.get("properties", {}).items()
+            if isinstance(value, dict)
+        }
+        detail = json.dumps(parameters, ensure_ascii=False, separators=(",", ":"))
+        description = " ".join(tool.description.split())[:300]
+        lines.append(f"- {name}: " + f"{description} params={detail}"[:400] + "\n")
+    body = "".join(lines)
+    if len(header + body + example) > limit:
+        body = "Descriptions and schemas omitted to fit the prompt budget.\n"
+        for name in tools:
+            line = f"- {name}\n"
+            if len(header + body + line + example) > limit - 100:
+                body += "Additional tools omitted to fit the prompt budget.\n"
+                break
+            body += line
+    return header + body + example
+
+
+def remaining_plan(plan) -> list[str]:
+    """Return unfinished plan items."""
+    return [item["text"] for item in plan if item["status"] != "done"]
+
+
+def continuation_message(plan) -> str:
+    """Request an action, explicit completion, or a user question."""
+    return (
+        "[HARNESS NOTICE] Continuation: the plan still has unfinished items. "
+        f"Remaining plan items: {json.dumps(remaining_plan(plan), ensure_ascii=False)}. "
+        "Continue the next step with <muse_tool>; if truly finished call task_done. "
+        "If a user decision is required, ask the user directly."
+    )
+
+
+def progress_notice(plan, mcp_tools=(), *, checkpoint=False, refresh=False) -> str:
+    """Merge checkpoint and protocol reminders within 1500 characters."""
+    parts = ["[HARNESS NOTICE]"]
+    if checkpoint:
+        parts.append("Checkpoint: first use update_plan to update progress, then continue.")
+    if refresh:
+        parts.append('Protocol refresh: <muse_tool name="read_file">{"path":"README.md"}</muse_tool>')
+        parts.append("Tools: list_files, search_files, read_file, edit_file, run_shell, update_plan, task_done.")
+        names = list(mcp_tools)
+        shown = []
+        for name in names:
+            if len(", ".join([*shown, name])) > 600:
+                break
+            shown.append(name)
+        parts.append("MCP tools: " + ", ".join(shown) +
+                     (f"; {len(names) - len(shown)} additional tools omitted" if len(shown) < len(names) else ""))
+    remaining = json.dumps(remaining_plan(plan), ensure_ascii=False)
+    parts.append("Remaining plan: " + (remaining if len(remaining) <= 350 else remaining[:300] + " ... (truncated)"))
+    parts.append("Call task_done when finished; never stop after merely stating a plan.")
+    return "\n".join(parts)

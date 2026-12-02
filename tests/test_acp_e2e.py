@@ -844,7 +844,7 @@ async def test_auto_nudge_recovers_into_real_tool_execution(agent_setup, tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fragment", ["工作", "", "The current profile is:"])
+@pytest.mark.parametrize("fragment", ["工作", "", "The current profile is:", "好的："])
 async def test_auto_nudge_recovers_fragment_after_tool_result(agent_setup, tmp_path, fragment):
     (tmp_path / "profiles.yaml").write_text("current: fixture-profile\n", encoding="utf-8")
     agent, session, upstream, client = agent_setup
@@ -1314,7 +1314,7 @@ def test_local_prompt_asserts_available_tools_and_first_call(approval_mode):
         "local_coding", approval_mode, "D:/workspace", platform_hint="Windows",
     )
 
-    assert "you DO have these five adapter tools available right now:" in local
+    assert "you DO have these local and task-control adapter tools available right now:" in local
     for name in ("list_files", "search_files", "read_file", "edit_file", "run_shell"):
         assert name in local
     assert "not through a native\nfunction-calling menu" in local
@@ -1326,7 +1326,7 @@ def test_local_prompt_asserts_available_tools_and_first_call(approval_mode):
 
     cloud = build_system_prompt("cloud_muse", approval_mode, "D:/workspace")
     assert cloud == CLOUD_MUSE_PROMPT
-    assert "you DO have these five adapter tools available right now:" not in cloud
+    assert "you DO have these local and task-control adapter tools available right now:" not in cloud
 
 
 def test_local_prompt_source_remains_ascii():
@@ -2584,3 +2584,443 @@ async def test_prompt_after_cancel_starts_with_fresh_turn_state(agent_setup, tmp
     assert session.cancel is not old_cancel
     assert not session.cancel.is_set()
     assert seen_cancels[1] == (session.cancel, False)
+
+@pytest.mark.parametrize("policy, tool, expected, asks", [
+    ("ask", "echo", "completed", False),
+    ("ask", "write", "completed", True),
+    ("read_only", "write", "failed", False),
+])
+def test_mcp_bridge_over_acp_stdio(workdir, policy, tool, expected, asks):
+    fixtures = Path(__file__).parent / "fixtures"
+    trace = workdir / "upstream.txt"
+    client = AcpClient(
+        [sys.executable, str(fixtures / "scripted_mcp_agent.py")], cwd=workdir,
+        env={"MCP_TRACE": str(trace), "MCP_TEST_TOOL": tool,
+             "MUSEAI_APPROVAL_MODE": policy, "MUSEAI_WARM_POOL_SIZE": "0"},
+    )
+    try:
+        capabilities = client.initialize()["result"]["agentCapabilities"]["mcpCapabilities"]
+        assert capabilities == {"http": True, "sse": True}
+        response = client.request("session/new", {
+            "cwd": str(workdir), "mcpServers": [{"name": "fake", "command": sys.executable,
+                "args": [str(fixtures / "fake_mcp_server.py")], "env": []}],
+        })
+        assert "error" not in response, response
+        sid = response["result"]["sessionId"]
+        result = client.prompt(sid, "Use the client tool")
+        assert result["result"]["stopReason"] == "end_turn"
+        notices = client.drain_notifications(timeout=0.2)
+        updates = [n["params"]["update"] for n in notices if n.get("method") == "session/update"]
+        starts = [u for u in updates if u.get("sessionUpdate") == "tool_call"]
+        assert len(starts) == 1
+        terminals = [u for u in updates if u.get("status") in {"completed", "failed"}]
+        assert len(terminals) == 1 and terminals[0]["status"] == expected
+        assert bool(client.permission_requests) is asks
+        sent = trace.read_text(encoding="utf-8")
+        assert "## MCP tools from the client" in sent
+        assert "mcp__fake__echo" in sent and "required" in sent
+        assert ("[OK]" if expected == "completed" else "[ERROR]") in sent
+        if expected == "completed":
+            assert "mcp-payload" in terminals[0]["rawOutput"]["output"]
+        assert "Finished from MCP results." in collect_text(notices)
+        client.prompt(sid, "/status")
+        assert "MCP `fake`: connected" in collect_text(client.drain_notifications(timeout=0.2))
+        assert "error" not in client.request("session/close", {"sessionId": sid})
+    finally:
+        assert client.close(timeout=15) == 0, client.stderr_tail()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_mode", ["session_cancel", "task_cancel"])
+async def test_mcp_cancel_emits_one_terminal(agent_setup, cancel_mode):
+    import acp
+
+    from museai_acp.mcp_hub import McpHub
+    from test_mcp_hub import server
+
+    agent, session, upstream, client = agent_setup
+    session.mcp_hub = McpHub(cwd=session.cwd)
+    await session.mcp_hub.connect([server()])
+    _install_scripted_upstream(upstream, [_tool_tag("mcp__fake__slow")])
+    prompt = asyncio.create_task(agent.prompt(session.session_id, [{"type": "text", "text": "go"}]))
+    try:
+        for _ in range(100):
+            if any(getattr(u, "status", None) == "in_progress" for u in client.updates):
+                break
+            await asyncio.sleep(0.01)
+        else:
+            pytest.fail("MCP call did not start")
+        if cancel_mode == "task_cancel":
+            prompt.cancel()
+        else:
+            await agent.cancel(session.session_id)
+        response = await asyncio.wait_for(prompt, 5)
+        starts = [u for u in client.updates if isinstance(u, acp.schema.ToolCallStart)]
+        assert len(starts) == 1
+        _assert_cancelled_tool_terminal(client, starts[0].tool_call_id, response, session)
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.asyncio
+async def test_mcp_trust_and_policy_precedence(agent_setup):
+    from museai_acp.mcp_hub import McpHub
+    from museai_acp.parser import ToolCall
+    from museai_acp.security import ApprovalMode
+    from test_mcp_hub import server
+
+    agent, session, _, client = agent_setup
+    session.mcp_hub = McpHub(cwd=session.cwd)
+    await session.mcp_hub.connect([server()])
+    write = ToolCall("mcp__fake__write", {}, "{}")
+    try:
+        assert (await agent._gate(session, write, "first", "other"))[0]
+        assert write.name in session.trusted
+        assert (await agent._gate(session, write, "second", "other"))[0]
+        assert len(client.permission_requests) == 1
+        session.approval = ApprovalMode.READ_ONLY
+        assert not (await agent._gate(session, write, "third", "other"))[0]
+        echo = ToolCall("mcp__fake__echo", {}, "{}")
+        assert (await agent._gate(session, echo, "read", "other"))[0]
+        session.trusted.clear()
+        session.approval = ApprovalMode.AUTO
+        assert (await agent._gate(session, write, "auto", "other"))[0]
+        unknown = ToolCall("mcp__fake__missing", {}, "{}")
+        allowed, reason = await agent._gate(session, unknown, "unknown", "other")
+        assert not allowed and "mcp__fake__echo" in reason
+        assert len(client.permission_requests) == 1
+    finally:
+        await agent.aclose()
+
+
+def test_mcp_prompt_budget_and_cloud_isolation():
+    from museai_acp.mcp_hub import McpTool
+    from museai_acp.prompts import CLOUD_MUSE_PROMPT, _mcp_prompt, build_system_prompt
+
+    tools = {
+        f"mcp__fake__tool_{i}": McpTool(
+            f"mcp__fake__tool_{i}", "fake", f"tool_{i}", "description " * 100,
+            '{"properties":{"text":{"type":"string"}},"required":["text"]}', True, "fake",
+        ) for i in range(500)
+    }
+    section = _mcp_prompt(tools)
+    assert len(section) <= 12000
+    assert "Descriptions and schemas omitted" in section
+    assert "mcp__fake__tool_0" in section
+    assert build_system_prompt("cloud_muse", "ask", ".", mcp_tools=tools) == CLOUD_MUSE_PROMPT
+    local = build_system_prompt("local_coding", "ask", ".", mcp_tools=tools)
+    assert "local and task-control adapter tools plus the MCP tools" in local
+    assert "update_plan" in local and "task_done" in local
+    baseline = build_system_prompt("local_coding", "ask", ".")
+    assert baseline == build_system_prompt("local_coding", "ask", ".", mcp_tools={})
+
+
+# 长程任务协议：脚本化上游通过 prompt 入口驱动适配器。
+def _done(summary="验证修改", remaining=None):
+    return _tool_tag("task_done", summary=summary, verified=True, remaining=remaining or [])
+
+
+def _plan(status="pending"):
+    return _tool_tag("update_plan", items=[{"text": "验证修改", "status": status}])
+
+
+@pytest.mark.asyncio
+async def test_long_plan_survives_prompts_and_emits_acp_update(agent_setup):
+    import acp
+    agent, session, upstream, client = agent_setup
+    _install_scripted_upstream(upstream, [_plan(), "请选择继续？", _plan("done"), _done()])
+    await agent.prompt(session.session_id, [{"type": "text", "text": "开始"}])
+    assert session.plan == [{"text": "验证修改", "status": "pending"}]
+    update = next(u for u in client.updates if isinstance(u, acp.schema.AgentPlanUpdate))
+    assert update.entries[0].content == "验证修改"
+    assert update.entries[0].status == "pending" and update.entries[0].priority == "medium"
+    await agent.prompt(session.session_id, [{"type": "text", "text": "continue"}])
+    assert session.plan[0]["status"] == "done"
+    assert session.tool_steps == 0
+    assert "验证修改" in _agent_text(client)
+    assert not client.permission_requests
+
+
+@pytest.mark.asyncio
+async def test_long_plain_reply_continues_to_tool_then_done(agent_setup):
+    agent, session, upstream, client = agent_setup
+    _install_scripted_upstream(upstream, [_plan(), "继续处理。", _tool_tag("list_files", path="."),
+                                          _plan("done"), _done("验证修改")])
+    response = await agent.prompt(session.session_id, [{"type": "text", "text": "开始"}])
+    assert response.stop_reason == "end_turn"
+    assert "task_done" in upstream.sent[2] and "验证修改" in upstream.sent[2]
+    assert session.tool_executions >= 1 and session.tool_steps == 1
+    assert "验证修改" in _agent_text(client)
+
+
+@pytest.mark.asyncio
+async def test_long_done_first_rejected_second_accepted_and_batch_stops(agent_setup, tmp_path):
+    agent, session, upstream, client = agent_setup
+    _install_scripted_upstream(upstream, [_plan(), _done("第一次"), _done("第二次") +
+        _tool_tag("edit_file", path="should-not-exist", content="bad")])
+    await agent.prompt(session.session_id, [{"type": "text", "text": "开始"}])
+    assert "[ERROR]" in upstream.sent[2] and "验证修改" in upstream.sent[2]
+    assert "第一次" not in _agent_text(client) and "第二次" in _agent_text(client)
+    assert not (tmp_path / "should-not-exist").exists()
+    assert session.tool_steps == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("question", ["继续吗？", "Which option?", "请确认所选方案。"])
+async def test_long_question_waits_for_user(agent_setup, question):
+    agent, session, upstream, _ = agent_setup
+    _install_scripted_upstream(upstream, [_plan(), question])
+    await agent.prompt(session.session_id, [{"type": "text", "text": "开始"}])
+    assert len(upstream.sent) == 2
+
+
+@pytest.mark.asyncio
+async def test_long_idle_limit(agent_setup):
+    agent, session, upstream, client = agent_setup
+    agent._config.max_idle_continues = 2
+    _install_scripted_upstream(upstream, [_plan(), "验证修改", "验证修改", "验证修改"])
+    await agent.prompt(session.session_id, [{"type": "text", "text": "开始"}])
+    assert len(upstream.sent) == 4
+    assert "send 'continue' to retry" in _agent_text(client)
+
+
+@pytest.mark.asyncio
+async def test_long_35_rounds_checkpoint_and_refresh_mcp(agent_setup):
+    from museai_acp.mcp_hub import McpHub
+    from test_mcp_hub import server
+    agent, session, upstream, client = agent_setup
+    agent._config.checkpoint_rounds = 5
+    agent._config.protocol_refresh_rounds = 5
+    session.mcp_hub = McpHub(cwd=session.cwd)
+    await session.mcp_hub.connect([server()])
+    try:
+        _install_scripted_upstream(upstream, [_tool_tag("list_files", path=".")] * 35 + [_done()])
+        await agent.prompt(session.session_id, [{"type": "text", "text": "开始"}])
+        assert session.tool_rounds == 35 and session.tool_steps == 35
+        assert "Checkpoint" not in upstream.sent[4]
+        assert "Checkpoint" in upstream.sent[5] and "update_plan" in upstream.sent[5]
+        assert "Protocol refresh" in upstream.sent[5] and "mcp__fake__echo" in upstream.sent[5]
+        assert upstream.sent[5].count("[HARNESS NOTICE]") == 1
+        assert "验证修改" in _agent_text(client)
+    finally:
+        await session.mcp_hub.aclose()
+
+
+@pytest.mark.asyncio
+async def test_long_cancel_during_continuation_wait(agent_setup):
+    import acp
+
+    from museai_acp.transport import Cancelled, ReplyChunk, SendResult
+    agent, session, upstream, client = agent_setup
+    waiting = asyncio.Event()
+    async def send(tid, text, *, on_chunk, cancel):
+        upstream.sent.append(text)
+        if len(upstream.sent) == 3:
+            waiting.set()
+            await cancel.wait()
+            raise Cancelled()
+        reply = _plan() + _tool_tag("list_files", path=".") if len(upstream.sent) == 1 else "继续处理。"
+        on_chunk(ReplyChunk(reply))
+        return SendResult(reply, tid)
+    upstream.send = send
+    task = asyncio.create_task(agent.prompt(session.session_id, [{"type": "text", "text": "开始"}]))
+    await asyncio.wait_for(waiting.wait(), 5)
+    await agent.cancel(session.session_id)
+    response = await asyncio.wait_for(task, 5)
+    assert response.stop_reason == "cancelled"
+    starts = [u for u in client.updates if isinstance(u, acp.schema.ToolCallStart)]
+    terminals = [u for u in client.updates if isinstance(u, acp.schema.ToolCallProgress)
+                 and u.status in {"completed", "failed"}]
+    assert len(starts) == len(terminals) == 1
+    assert starts[0].tool_call_id == terminals[0].tool_call_id
+
+
+@pytest.mark.asyncio
+async def test_long_cloud_does_not_execute_internal_tools_or_continue(agent_setup):
+    import acp
+    agent, session, upstream, client = agent_setup
+    session.mode = "cloud_muse"
+    _install_scripted_upstream(upstream, [_plan() + _done()])
+    await agent.prompt(session.session_id, [{"type": "text", "text": "开始"}])
+    assert len(upstream.sent) == 1 and not session.plan
+    assert not any(isinstance(u, acp.schema.AgentPlanUpdate) for u in client.updates)
+
+
+@pytest.mark.parametrize("policy", ["ask", "read_only", "auto"])
+def test_long_protocol_over_acp_stdio(tmp_path, policy):
+    trace = tmp_path / "trace.jsonl"
+    fixtures = Path(__file__).parent / "fixtures"
+    replies = [_plan(), "继续处理。", _tool_tag("list_files", path="."), "继续吗？",
+               _plan("done"), _done("全部验证完成")]
+    client = AcpClient([sys.executable, str(fixtures / "long_task_agent.py")], cwd=tmp_path,
+                       env={"LONG_TASK_TRACE": str(trace), "LONG_TASK_REPLIES": json.dumps(replies),
+                            "MUSEAI_APPROVAL_MODE": policy, "MUSEAI_WARM_POOL_SIZE": "0"})
+    try:
+        client.initialize()
+        sid = client.new_session(str(tmp_path))["result"]["sessionId"]
+        assert client.prompt(sid, "开始")["result"]["stopReason"] == "end_turn"
+        first = client.drain_notifications()
+        plans = [n["params"]["update"] for n in first if session_update_kind(n) == "plan"]
+        assert plans[0]["entries"] == [{"content": "验证修改", "status": "pending", "priority": "medium"}]
+        assert client.prompt(sid, "continue")["result"]["stopReason"] == "end_turn"
+        second = client.drain_notifications()
+        assert "全部验证完成" in collect_text(second)
+        sent = [json.loads(line) for line in trace.read_text("utf-8").splitlines()]
+        assert "task_done" in sent[2] and "验证修改" in sent[2]
+        assert not client.permission_requests
+    finally:
+        client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool,args", [
+    ("update_plan", {"items": [{"text": "step", "status": []}]}),
+    ("update_plan", {"items": [{"status": "done"}]}),
+    ("update_plan", {"items": "bad"}),
+    ("task_done", {"summary": "done", "verified": "true", "remaining": []}),
+    ("task_done", {"summary": "done", "verified": False, "remaining": [1]}),
+])
+async def test_long_invalid_internal_arguments_return_error(agent_setup, tool, args):
+    from museai_acp.parser import ToolCall
+    agent, session, _, client = agent_setup
+    result = await agent._execute_one(session, ToolCall(tool, args, "{}"))
+    assert result.startswith("[ERROR]")
+    assert not session.plan and not session.task_completed and not client.permission_requests
+
+
+def test_long_protocol_refresh_is_bounded_and_can_be_disabled():
+    from museai_acp.prompts import progress_notice
+    names = [f"mcp__fake__tool_{i}" for i in range(500)]
+    text = progress_notice([{"text": "x" * 5000, "status": "pending"}], names, refresh=True)
+    assert len(text) < 1500 and "additional tools omitted" in text
+    assert "update_plan" in text and "task_done" in text
+
+
+def test_long_config_environment(monkeypatch):
+    from museai_acp.config import load_config
+    for key, value in {"MAX_TOOL_ROUNDS": 240, "MAX_TOOL_STEPS": 800,
+                       "MAX_IDLE_CONTINUES": 5, "CHECKPOINT_ROUNDS": 0,
+                       "PROTOCOL_REFRESH_ROUNDS": 0}.items():
+        monkeypatch.setenv("MUSEAI_" + key, str(value))
+    config = load_config()
+    assert config.max_tool_rounds == 240 and config.max_tool_steps == 800
+    assert config.max_idle_continues == 5
+    assert config.checkpoint_rounds == config.protocol_refresh_rounds == 0
+
+
+
+def test_long_cancel_over_acp_stdio(tmp_path):
+    import time
+
+    trace = tmp_path / "cancel-trace.jsonl"
+    fixture = Path(__file__).parent / "fixtures" / "long_task_agent.py"
+    replies = [_plan() + _tool_tag("list_files", path="."), "继续处理。", "WAIT_FOR_CANCEL"]
+    client = AcpClient([sys.executable, str(fixture)], cwd=tmp_path,
+                       env={"LONG_TASK_TRACE": str(trace), "LONG_TASK_REPLIES": json.dumps(replies),
+                            "MUSEAI_WARM_POOL_SIZE": "0"})
+    response = []
+    errors = []
+    def prompt():
+        try:
+            response.append(client.prompt(sid, "开始"))
+        except Exception as exc:
+            errors.append(exc)
+    worker = threading.Thread(target=prompt, daemon=True)
+    try:
+        client.initialize()
+        sid = client.new_session(str(tmp_path))["result"]["sessionId"]
+        worker.start()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if trace.exists() and len(trace.read_text("utf-8").splitlines()) == 3:
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail("未进入续推等待状态")
+        client.notify("session/cancel", {"sessionId": sid})
+        worker.join(5)
+        assert not worker.is_alive() and not errors
+        assert response[0]["result"]["stopReason"] == "cancelled"
+        updates = [n["params"]["update"] for n in client.drain_notifications()
+                   if session_update_kind(n) in {"tool_call", "tool_call_update"}]
+        starts = [u["toolCallId"] for u in updates if u["sessionUpdate"] == "tool_call"]
+        terminals = [u["toolCallId"] for u in updates if u.get("status") in {"completed", "failed"}]
+        assert starts == terminals and len(starts) == 1
+    finally:
+        client.close()
+        if worker.ident:
+            worker.join(5)
+
+
+@pytest.mark.asyncio
+async def test_long_progress_resets_idle_and_remaining_is_reported(agent_setup):
+    agent, session, upstream, client = agent_setup
+    agent._config.max_idle_continues = 2
+    _install_scripted_upstream(upstream, [
+        _plan(), "继续处理。", "继续处理。", _plan(), "继续处理。", "继续处理。",
+        _tool_tag("list_files", path="."), "继续处理。", "继续处理。",
+        _done("需要后续验证", remaining=["验证修改"]),
+    ])
+    await agent.prompt(session.session_id, [{"type": "text", "text": "开始"}])
+    assert sum("Continuation:" in sent for sent in upstream.sent) == 6
+    assert "send 'continue' to retry" not in _agent_text(client)
+    assert "需要后续验证" in _agent_text(client) and "- 验证修改" in _agent_text(client)
+    assert session.tool_steps == 1
+
+
+@pytest.mark.asyncio
+async def test_long_periodic_notices_disabled(agent_setup):
+    agent, session, upstream, _ = agent_setup
+    agent._config.checkpoint_rounds = agent._config.protocol_refresh_rounds = 0
+    _install_scripted_upstream(upstream, [_tool_tag("list_files", path=".")] * 21 + [_done()])
+    await agent.prompt(session.session_id, [{"type": "text", "text": "开始"}])
+    assert not any("Checkpoint:" in sent or "Protocol refresh:" in sent for sent in upstream.sent[1:])
+
+
+@pytest.mark.asyncio
+async def test_no_plan_complete_answer_after_read_ends_turn(agent_setup, tmp_path):
+    (tmp_path / "note.txt").write_text("alpha-payload", encoding="utf-8")
+    agent, session, upstream, client = agent_setup
+    _install_scripted_upstream(upstream, [
+        _tool_tag("read_file", path="note.txt"), "文件内容是 alpha-payload。",
+    ])
+    response = await agent.prompt(session.session_id, [{"type": "text", "text": "读取文件并回答内容"}])
+    assert response.stop_reason == "end_turn"
+    assert len(upstream.sent) == 2
+    assert "alpha-payload" in upstream.sent[1]
+    assert "文件内容是 alpha-payload。" in _agent_text(client)
+    assert "stopped without a complete answer" not in _agent_text(client)
+    assert not session.plan and session.tool_executions == 1
+
+
+@pytest.mark.asyncio
+async def test_old_plan_does_not_continue_unrelated_plain_question(agent_setup):
+    agent, session, upstream, client = agent_setup
+    _install_scripted_upstream(upstream, [_plan(), "请选择继续？", "二加二等于四。"])
+    await agent.prompt(session.session_id, [{"type": "text", "text": "开始任务"}])
+    assert len(upstream.sent) == 2
+    assert session.plan == [{"text": "验证修改", "status": "pending"}]
+    response = await agent.prompt(session.session_id, [{"type": "text", "text": "二加二等于几"}])
+    assert response.stop_reason == "end_turn"
+    assert len(upstream.sent) == 3 and session.tool_rounds == session.tool_executions == 0
+    assert "二加二等于四。" in _agent_text(client)
+    assert "stopped without a complete answer" not in _agent_text(client)
+
+
+@pytest.mark.asyncio
+async def test_empty_update_plan_clears_plan_and_notifies_client(agent_setup):
+    import acp
+
+    agent, session, upstream, client = agent_setup
+    _install_scripted_upstream(upstream, [
+        _plan(), "请选择继续？", _tool_tag("update_plan", items=[]), "已清除旧计划。",
+    ])
+    await agent.prompt(session.session_id, [{"type": "text", "text": "开始任务"}])
+    assert session.plan
+    response = await agent.prompt(session.session_id, [{"type": "text", "text": "清除旧计划"}])
+    updates = [u for u in client.updates if isinstance(u, acp.schema.AgentPlanUpdate)]
+    assert response.stop_reason == "end_turn" and len(upstream.sent) == 4
+    assert not session.plan
+    assert len(updates) == 2 and updates[0].entries and updates[1].entries == []
+    assert "Plan updated; 0 item(s) remaining" in upstream.sent[3]
+    assert "stopped without a complete answer" not in _agent_text(client)
