@@ -57,8 +57,11 @@ def _make_tarball(exe_name: str) -> bytes:
         info.size = len(script)
         info.mode = 0o755
         tar.addfile(info, io.BytesIO(script))
-    # Pad so Content-Length is meaningful and a partial read would be detectable.
-    return buf.getvalue() + PAYLOAD
+        # 将填充放在归档内，保持 Content-Length 可测且 gzip 数据合法。
+        padding = tarfile.TarInfo("padding.bin")
+        padding.size = len(PAYLOAD)
+        tar.addfile(padding, io.BytesIO(PAYLOAD))
+    return buf.getvalue()
 
 
 def _prepare_pkg(tmp_path: Path) -> Path:
@@ -324,3 +327,35 @@ def test_concurrent_launchers_download_only_once(tmp_path: Path, stale_lock: boo
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_old_install_lock_owned_by_live_process_is_preserved(tmp_path: Path) -> None:
+    """慢速安装仍在运行时，其他启动器等待锁释放并复用安装结果。"""
+    pkg = _prepare_pkg(tmp_path)
+    lock = pkg / ".install.lock"
+    expired = time.time() - 360
+    owner = {"pid": os.getpid(), "ts": int(expired * 1000)}
+    lock.write_text(json.dumps(owner), encoding="utf-8")
+    os.utime(lock, (expired, expired))
+    env = dict(os.environ)
+    env["MUSEAI_ACP_RELEASE_BASE"] = "http://127.0.0.1:1"
+    harness = "console.log('STARTED'); require(process.argv[1]).ensureBinary().then(() => console.log('READY'))"
+    proc = subprocess.Popen(
+        [NODE, "-e", harness, str(pkg / "lib" / "install.js")],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    try:
+        assert proc.stdout.readline().strip() == "STARTED"
+        with pytest.raises(subprocess.TimeoutExpired):
+            proc.communicate(timeout=0.5)
+        assert lock.exists() and json.loads(lock.read_text(encoding="utf-8")) == owner
+        exe_name = "museai-acp.exe" if sys.platform == "win32" else "museai-acp"
+        (pkg / "lib" / "bin" / exe_name).write_bytes(b"installed-by-owner")
+        lock.unlink()
+        stdout, stderr = proc.communicate(timeout=10)
+        assert proc.returncode == 0, stdout + stderr
+        assert "READY" in stdout
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate(timeout=5)

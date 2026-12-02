@@ -139,21 +139,29 @@ class McpHub:
         try:
             if not isinstance(spec, (McpServerStdio, HttpMcpServer, SseMcpServer)):
                 raise ValueError(f"Unsupported MCP transport: {type(spec).__name__}")
+            cancelled = False
             async with self._transport(spec) as streams, ClientSession(*streams[:2]) as session:
-                await session.initialize()
-                tools = []
-                cursor = None
-                while True:
-                    page = await session.list_tools(cursor=cursor)
-                    tools.extend(page.tools)
-                    cursor = page.nextCursor
-                    if not cursor:
-                        break
-                state.discovered = tools
-                state.tool_count = len(tools)
-                state.session = session
-                state.ready.set()
-                await state.stop.wait()
+                try:
+                    await session.initialize()
+                    tools = []
+                    cursor = None
+                    while True:
+                        page = await session.list_tools(cursor=cursor)
+                        tools.extend(page.tools)
+                        cursor = page.nextCursor
+                        if not cursor:
+                            break
+                    state.discovered = tools
+                    state.tool_count = len(tools)
+                    state.session = session
+                    state.ready.set()
+                    await state.stop.wait()
+                except asyncio.CancelledError:
+                    # 先正常退出 SDK 上下文，完成子进程终止与等待，再传播取消。
+                    # 直接携带取消退出会令 AnyIO 的清理等待也被取消。
+                    cancelled = True
+            if cancelled:
+                raise asyncio.CancelledError
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - 单个服务故障不影响会话
