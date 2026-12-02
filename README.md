@@ -2,124 +2,136 @@
 
 # museai-acp
 
-**Bring your own [muse.ai](https://muse.ai) personal agent into [Codeg](https://github.com/spacering-net/codeg), [Zed](https://zed.dev/acp), and any other ACP client.**
+**把你自己的 [muse.ai](https://muse.ai) 个人智能体，接进 [Codeg](https://github.com/spacering-net/codeg)、[Zed](https://zed.dev/acp) 和任何 ACP 客户端。**
 
-One local process · no public tunnel · no headless browser · your account, your quota
+单进程本地运行 · 无需公网隧道 · 无需无头浏览器 · 用你自己的账号和额度
 
 [![CI](https://github.com/ana52070/museai-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/ana52070/museai-acp/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ana52070/museai-acp?sort=semver)](https://github.com/ana52070/museai-acp/releases)
 [![npm](https://img.shields.io/npm/v/museai-acp.svg)](https://www.npmjs.com/package/museai-acp)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![LINUX DO](https://img.shields.io/badge/community-LINUX%20DO-f5a623.svg)](https://linux.do)
+[![LINUX DO](https://img.shields.io/badge/社区-LINUX%20DO-f5a623.svg)](https://linux.do)
 
-English · [简体中文](README.zh-CN.md)
+简体中文 · [English](README.en.md)
 
 </div>
 
 ---
 
-`museai-acp` is an adapter that speaks the [Agent Client Protocol](https://agentclientprotocol.com)
-(ACP v1, JSON-RPC over stdio) on one side and the muse.ai gateway on the other. Your editor gets a
-coding agent with tool cards, permission dialogs and plans; muse.ai does the thinking; every file read,
-edit and shell command runs **on your machine**, inside a sandbox you control.
+`museai-acp` 是一个协议适配器：一端说 [Agent Client Protocol](https://agentclientprotocol.com)
+（ACP v1，基于 stdio 的 JSON-RPC），另一端连 muse.ai 网关。编辑器里得到的是一个完整的编程智能体——
+工具卡片、审批弹窗、任务计划一应俱全；思考交给 muse.ai，而每一次读文件、改代码、跑命令都**在你自己的机器上**、
+在你可控的沙箱里执行。
 
 > [!NOTE]
-> Not to be confused with [`BrokkAi/muse-acp`](https://github.com/BrokkAi/muse-acp), which adapts
-> **Meta Muse Code**, a terminal coding tool. This project adapts **Meta `muse.ai`**, the personal
-> agent platform. Different upstream, different auth, different features.
+> 请勿与 [`BrokkAi/muse-acp`](https://github.com/BrokkAi/muse-acp) 混淆。那个项目适配的是终端编程工具
+> **Meta Muse Code**；本项目适配的是个人智能体平台 **Meta `muse.ai`**。上游、认证方式和功能都不同。
 
-## Contents
+## 目录
 
-- [Highlights](#highlights)
-- [Quick start](#quick-start)
-- [How it works](#how-it-works)
-- [Features in depth](#features-in-depth)
-- [Client setup](#client-setup)
-- [Configuration](#configuration)
-- [Commands](#commands)
-- [Security model](#security-model)
-- [Risks and scope](#risks-and-scope)
-- [Troubleshooting](#troubleshooting)
-- [Development](#development)
-- [Acknowledgements](#acknowledgements)
-- [License](#license)
+- [亮点](#亮点)
+- [快速开始](#快速开始)
+- [工作原理](#工作原理)
+- [功能详解](#功能详解)
+- [客户端配置](#客户端配置)
+- [配置项](#配置项)
+- [命令](#命令)
+- [安全模型](#安全模型)
+- [风险与适用范围](#风险与适用范围)
+- [常见问题](#常见问题)
+- [开发](#开发)
+- [致谢](#致谢)
+- [许可证](#许可证)
 
-## Highlights
+## 亮点
 
-- **A real coding agent inside your editor.** Ten local tools — list, read, search, glob, write, edit,
-  shell (foreground and background), shell output, kill, web fetch — rendered as native ACP tool cards
-  with diff previews and approval prompts.
-- **Built for long tasks.** Explicit plans (`update_plan`) synced to the client, explicit completion
-  (`task_done`), automatic continuation while the plan still has open items, and generous per-request
-  budgets (200 tool batches / 600 tool calls).
-- **Automatic context compaction.** When a muse.ai thread grows past a threshold, the adapter asks for
-  a structured handoff summary and continues on a fresh thread — like Claude Code's auto-compact.
-  `/compact` and `/clear` are there when you want them.
-- **Sessions survive restarts.** Conversations, plans and task state are persisted locally; ACP
-  `session/load` replays the transcript and picks the task up where it stopped.
-- **Your client's MCP servers, available to muse.ai.** stdio, Streamable HTTP and SSE servers passed in
-  by Codeg or Zed are exposed as `mcp__<server>__<tool>` tools, gated by the same approval policy.
-- **Project memory.** `AGENTS.md`, `CLAUDE.md` and `MUSE.md` are loaded from your workspace (up to the
-  git root); `@file` references from the client are inlined into the prompt.
-- **Two modes.** `local_coding` for work on your machine; `cloud_muse` as a pure pass-through to muse.ai's
-  native cloud abilities (browsing, Muse Mail, Goals/Tasks, image generation).
-- **Safe by default.** Realpath sandbox, read-only command whitelist, three approval policies, SSRF guard
-  for `web_fetch`, and global package installs always require confirmation — even in `auto`.
+- **编辑器里的真·编程智能体。** 十个本地工具：列目录、读、搜索、glob、写、改、shell（前台与后台）、
+  读取后台输出、结束进程、抓取网页。全部以原生 ACP 工具卡片呈现，带 diff 预览和审批。
+- **为长任务而生。** 显式计划（`update_plan`）同步到客户端计划面板，显式完成（`task_done`）；
+  计划没做完就自动续推；每次请求的预算放宽到 200 批 / 600 次工具调用。
+- **自动压缩上下文。** muse.ai 线程过长时，适配器让模型写一份结构化交接摘要，再换新线程继续——
+  效果类似 Claude Code 的 auto-compact。随时可用 `/compact`、`/clear` 手动处理。
+- **重启不丢会话。** 对话、计划和任务状态持久化到本地；通过 ACP `session/load` 回放记录，
+  从中断处接着干。
+- **客户端的 MCP 工具，muse.ai 也能用。** Codeg、Zed 传入的 stdio / Streamable HTTP / SSE 服务，
+  以 `mcp__<服务名>__<工具名>` 的形式暴露给模型，受同一套审批策略约束。
+- **项目记忆。** 从工作区（向上直到 git 根目录）加载 `AGENTS.md`、`CLAUDE.md`、`MUSE.md`；
+  客户端里 `@` 的文件会直接内联进提示词。
+- **两种模式。** `local_coding` 在本机干活；`cloud_muse` 直通 muse.ai 原生云端能力
+  （浏览网页、Muse Mail、Goals/Tasks、图像生成）。
+- **默认就安全。** realpath 路径沙箱、只读命令白名单、三档审批策略、`web_fetch` 的 SSRF 防护；
+  全局安装软件包永远需要确认——哪怕是 `auto` 模式。
 
-The long-task harness was validated end-to-end against a real muse.ai account: multi-module refactors that
-crossed the compaction threshold several times, a hard process kill mid-task followed by `session/load`
-and a one-word "continue", and the client MCP bridge inside Codeg.
+长任务能力已在真实 muse.ai 账号上做过端到端压测：多模块重构任务中途多次触发自动压缩；
+任务做到一半强杀进程，`session/load` 恢复后只说一句"继续"就能补完剩余部分；Codeg 内的 MCP 桥接也已实测可用。
 
-## Quick start
+## 快速开始
 
-**1. Install** — no Python required; the npm package fetches a self-contained binary for your platform:
+**1. 安装**——无需 Python，npm 包会为你的平台下载独立二进制：
 
 ```bash
 npm install -g museai-acp
 museai-acp --version
 ```
 
-**2. Log in** — paste your muse.ai session cookie (`hatch_sess`); it is verified before it is saved:
+**2. 登录**——粘贴 muse.ai 的会话 Cookie（`hatch_sess`），保存前会先实际校验：
 
 ```bash
 museai-acp login
 ```
 
-**3. Connect your editor** — print a ready-to-paste Codeg configuration:
+**3. 接入编辑器**——生成可直接粘贴的 Codeg 配置：
 
 ```bash
 museai-acp print-codeg-config --npx
 ```
 
-Open a folder in Codeg, start a session with the `museai-acp` agent, and send `/status` to confirm
-the version, login state and connected MCP servers.
+在 Codeg 中打开一个文件夹，用 `museai-acp` 智能体开启会话，发送 `/status`，
+确认版本号、登录状态以及已连接的 MCP 服务。
 
 > [!TIP]
-> No account yet? `museai-acp --mock` runs the full protocol — streaming, tool cards, permission
-> prompts — against an offline mock upstream, so you can wire up a client first.
+> 还没有账号？`museai-acp --mock` 会用离线模拟上游跑完整协议——流式输出、工具卡片、审批弹窗都有，
+> 可以先把客户端接通。
 
-## How it works
+<details>
+<summary>Cookie 从哪里拿？</summary>
+
+浏览器登录 <https://muse.ai> 后：
+
+| 浏览器 | 位置 |
+| :--- | :--- |
+| Chrome / Edge / Brave | F12 → Application → Cookies → `https://muse.ai` |
+| Firefox | F12 → 存储 → Cookie → `https://muse.ai` |
+| Safari | 开发 → 显示网页检查器 → 存储 → Cookie |
+
+复制 `hatch_sess` 的**值**，或者把整段 Cookie 复制成 `a=b; c=d` 形式也可以；Netscape cookie 文件、
+`{"cookies": {...}}` JSON 同样支持。输入不回显，Cookie 不会被打印、记录或写进错误信息。
+登录会先调用 muse.ai 的鉴权接口确认有效再落盘；失败的尝试不会覆盖已有登录。
+
+</details>
+
+## 工作原理
 
 ```mermaid
 flowchart LR
-  subgraph client["ACP client · Codeg / Zed"]
-    UI["chat · tool cards · plans<br/>permission dialogs"]
-    MCPS["client MCP servers"]
+  subgraph client["ACP 客户端 · Codeg / Zed"]
+    UI["对话 · 工具卡片 · 计划<br/>审批弹窗"]
+    MCPS["客户端 MCP 服务"]
   end
 
-  subgraph proc["museai-acp · single process"]
+  subgraph proc["museai-acp · 单进程"]
     direction TB
-    ACP["acp_server<br/>ACP v1 · sessions · approval · tool loop"]
-    PARSE["parser<br/>streaming &lt;muse_tool&gt; parser"]
-    TOOLS["tools · background · web<br/>sandboxed local tools"]
-    HUB["mcp_hub<br/>MCP client bridge"]
-    CTX["compaction · session_store<br/>handoff · persistence"]
-    TX["transport · thread_pool<br/>muse-cli gateway · warm threads"]
+    ACP["acp_server<br/>ACP v1 · 会话 · 审批 · 工具循环"]
+    PARSE["parser<br/>流式 &lt;muse_tool&gt; 解析"]
+    TOOLS["tools · background · web<br/>沙箱化本地工具"]
+    HUB["mcp_hub<br/>MCP 客户端桥接"]
+    CTX["compaction · session_store<br/>交接摘要 · 持久化"]
+    TX["transport · thread_pool<br/>muse-cli 网关 · 预热线程"]
   end
 
-  subgraph up["upstream"]
-    MUSE["muse.ai personal agent<br/>your account · your quota"]
+  subgraph up["上游"]
+    MUSE["muse.ai 个人智能体<br/>你的账号 · 你的额度"]
   end
 
   UI <-->|"stdio · JSON-RPC 2.0"| ACP
@@ -130,134 +142,118 @@ flowchart LR
   ACP --> TX -->|"Noise-XX over WSS"| MUSE
 ```
 
-muse.ai has no native function calling for third-party tools, so in `local_coding` mode the agent is
-instructed to express local work as text tags:
+muse.ai 不支持第三方工具的原生函数调用，所以在 `local_coding` 模式下，模型被要求用文本标签表达本地操作：
 
 ```xml
 <muse_tool name="edit_file">{"path": "app.py", "edits": [{"old_text": "LIMIT = 1", "new_text": "LIMIT = 2"}]}</muse_tool>
 ```
 
-The parser is a streaming state machine rather than a regex: it holds back any suffix that could still
-become a tag, so half-written calls never flash into the chat, and turns each complete call into a real
-ACP `tool_call` with a diff preview and an approval gate. Results go back to muse.ai as the next message,
-prefixed `[OK]` or `[ERROR]`.
+解析器是流式状态机而不是正则：任何可能变成标签的后缀都会先压住不显示，半截标签不会闪进聊天区；
+每个完整调用都会变成真正的 ACP `tool_call`，带 diff 预览和审批。执行结果以 `[OK]` / `[ERROR]` 开头，
+作为下一条消息回传给 muse.ai。
 
-**Warm threads.** A fresh muse.ai thread is slower to produce its first token. On startup the adapter
-pre-warms a small pool of scratch threads (default 1, max 2), so a new session starts on a warm one.
-Measured on a real account: 1.8–3.8 s to first token warm versus 3.3–3.5 s cold. Every thread the
-adapter creates is deleted on `session/close` or exit; `museai-acp cleanup` removes any left behind by
-a crash.
+**预热线程。** 新建的 muse.ai 线程出首字更慢。适配器启动时会预热一个小线程池（默认 1 个，最多 2 个），
+新会话直接用热线程。真实账号实测首字延迟：热线程 1.8–3.8 秒，冷线程 3.3–3.5 秒。
+适配器创建的线程都会在 `session/close` 或退出时删除；进程崩溃遗留的线程可用 `museai-acp cleanup` 清理。
 
-## Features in depth
+## 功能详解
 
-### Modes and approval policies
+### 模式与审批策略
 
-| Mode | What runs | Local tools | muse.ai cloud abilities |
+| 模式 | 运行方式 | 本地工具 | muse.ai 云端能力 |
 | :--- | :--- | :---: | :---: |
-| **`local_coding`** (default) | You talk to muse.ai; every file and shell action runs on your machine | ✅ | ❌ disabled by prompt |
-| **`cloud_muse`** | Pure pass-through to the native cloud agent | ❌ | ✅ browsing, Muse Mail, Goals/Tasks, image generation |
+| **`local_coding`**（默认） | 与 muse.ai 对话，所有文件和 shell 操作在本机执行 | ✅ | ❌ 由提示词禁用 |
+| **`cloud_muse`** | 直通原生云端智能体 | ❌ | ✅ 浏览、Muse Mail、Goals/Tasks、图像生成 |
 
-| `approval_mode` | Reads | Whitelisted read-only shell | File writes | Other shell | Global installs |
+| `approval_mode` | 读取 | 白名单只读命令 | 写文件 | 其他命令 | 全局安装 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`ask`** (default) | auto | auto | prompt | prompt | prompt |
-| `read_only` | auto | auto | refused | refused | refused |
-| `auto` | auto | auto | auto | auto | **prompt** |
+| **`ask`**（默认） | 自动 | 自动 | 询问 | 询问 | 询问 |
+| `read_only` | 自动 | 自动 | 拒绝 | 拒绝 | 拒绝 |
+| `auto` | 自动 | 自动 | 自动 | 自动 | **询问** |
 
-Both are switchable mid-session from the client's selectors or with `/mode`.
+两者都可在会话中途通过客户端选择器或 `/mode` 切换。
 
-### Local tools
+### 本地工具
 
-| Tool | What it does |
+| 工具 | 作用 |
 | :--- | :--- |
-| `list_files` | Workspace tree (default depth 3); skips `.git`, `node_modules`, `.venv`, `__pycache__`. |
-| `read_file` | Numbered lines, default 1–400, 128 KiB cap. |
-| `search_files` | Text or regex search with `path`, `glob` and case options; 50 matches by default. |
-| `glob_files` | `**` patterns, newest first, up to 200 results. |
-| `write_file` | Create or replace a file; replacing requires reading it first in the same session. |
-| `edit_file` | Exact replacements, including atomic multi-hunk `edits`; diff preview before approval. |
-| `run_shell` | Run a command in the workspace (default timeout 120 s, live output); `background: true` returns a `shell_id`. |
-| `shell_output` | Incremental output, status and exit code of a background shell; can wait up to 60 s. |
-| `kill_shell` | Terminate a background shell's whole process tree. |
-| `web_fetch` | Fetch an HTTP(S) page as readable text (30 s timeout, 5 MiB download cap). |
+| `list_files` | 目录树（默认 3 层），自动跳过 `.git`、`node_modules`、`.venv`、`__pycache__`。 |
+| `read_file` | 带行号读取，默认 1–400 行，上限 128 KiB。 |
+| `search_files` | 文本或正则搜索，支持 `path`、`glob`、大小写选项，默认返回 50 条。 |
+| `glob_files` | 支持 `**`，按修改时间倒序，最多 200 条。 |
+| `write_file` | 新建或整体覆盖文件；覆盖前必须在本会话中读过该文件。 |
+| `edit_file` | 精确替换，支持原子化的多处修改 `edits`；审批前展示 diff。 |
+| `run_shell` | 在工作区执行命令（默认超时 120 秒，实时输出）；`background: true` 返回 `shell_id`。 |
+| `shell_output` | 增量读取后台 shell 的输出、状态和退出码，最多可等待 60 秒。 |
+| `kill_shell` | 结束后台 shell 的整个进程树。 |
+| `web_fetch` | 抓取 HTTP(S) 网页并提取可读文本（30 秒超时，下载上限 5 MiB）。 |
 
-Background shells: up to 8 per session, 1 MiB ring buffer each, all terminated when the session closes.
-`/shells` lists them.
+后台 shell：每个会话最多 8 个，每个输出缓冲 1 MiB（环形），会话关闭时全部结束。`/shells` 可查看列表。
 
-### Long-running tasks
+### 长任务
 
-- **Plans.** For multi-step work the agent calls `update_plan`; the plan appears in the client's plan
-  view and persists across requests in the same session.
-- **Explicit completion.** While a plan has unfinished items and the request has made progress, a
-  tool-less reply does not end the turn — the adapter asks the agent to continue (up to 3 idle nudges).
-  `task_done` ends the turn with a summary and an honest list of anything left.
-- **Short-reply check.** A short reply with no tool call and no question gets a hidden confirmation probe:
-  the agent either answers `DONE` (silently ends the turn) or emits the tool call it meant to make.
-- **Budgets.** 200 tool batches and 600 tool calls per request, 12 calls per batch, with a progress
-  checkpoint every 20 batches and a compact protocol refresh every 8.
-- **Resilience.** Transient upstream errors retry with 1 s / 3 s / 8 s backoff, without ever re-sending
-  a message the gateway already accepted. muse.ai interim *commentary* messages are merged into the reply
-  instead of being mistaken for it, and every outgoing message is kept under the gateway's 64 KiB frame.
+- **计划。** 多步骤任务先调用 `update_plan`，计划显示在客户端计划面板，并在同一会话的多次请求间保留。
+- **显式完成。** 计划还有未完成项、且本次请求已有进展时，模型只回文字不会结束本轮——适配器会让它继续
+  （连续无进展最多 3 次）。`task_done` 会带着总结和如实列出的剩余项结束本轮。
+- **短回复确认。** 没调工具、也不是提问的短回复，会触发一个隐藏的确认探针：模型要么回 `DONE`（静默结束），
+  要么补上它本该发出的工具调用。
+- **预算。** 每次请求 200 批 / 600 次工具调用，每批最多 12 个；每 20 批做一次进度检查点，每 8 批刷新一次精简协议。
+- **容错。** 上游临时故障按 1 / 3 / 8 秒退避重试，网关已接收的消息绝不重发。muse.ai 的中间 *commentary*
+  消息会合并进回复，不会被误当作最终回复；每条发往上游的消息都控制在网关 64 KiB 帧上限以内。
 
-### Context compaction
+### 上下文压缩
 
-The adapter tracks how much text each muse.ai thread carries. Past `MUSEAI_COMPACT_THRESHOLD_CHARS`
-(default 240,000), at the next safe point between tool batches it:
+适配器会统计每个 muse.ai 线程承载的文本量。超过 `MUSEAI_COMPACT_THRESHOLD_CHARS`（默认 240,000 字符）后，
+在两批工具调用之间的安全点：
 
-1. asks the current thread for a structured handoff summary (goal and requirements, decisions, files
-   changed, current state, next steps, pitfalls) — hidden from the chat;
-2. falls back to a summary built from local state if that request fails;
-3. continues on a fresh thread with the full rules, project instructions, MCP tool list, summary,
-   remaining plan and the pending tool results, and deletes the old thread in the background.
+1. 让当前线程写一份结构化交接摘要（目标与要求、已做决定、改过的文件、当前状态、下一步、注意事项），
+   这条请求不在聊天中显示；
+2. 摘要请求失败时，用本地状态构建兜底摘要；
+3. 换到新线程，重新注入完整规则、项目指令、MCP 工具列表、摘要、剩余计划和待发送的工具结果，旧线程在后台删除。
 
-The chat shows a one-line notice. `/compact` does this on demand; `/clear` starts over without a summary;
-`/status` shows the current usage.
+聊天区只显示一行提示。`/compact` 立即压缩，`/clear` 不留摘要直接重来，`/status` 显示当前用量。
 
-### Session persistence and recovery
+### 会话持久化与恢复
 
-Sessions are written atomically as JSON (the last 60 messages, plan, files touched, recent calls,
-latest handoff summary) to `%LOCALAPPDATA%\museai-acp\sessions` on Windows or
-`${XDG_STATE_HOME:-~/.local/state}/museai-acp/sessions` elsewhere. The adapter implements ACP
-`session/list` and `session/load`: the client gets the transcript and plan replayed, and the next message
-continues on a fresh thread seeded with a handoff. A persisted `auto` approval is reset to your configured
-default on load. `/sessions` lists recent sessions for the current folder. Files older than 30 days or
-beyond 200 are pruned; `MUSEAI_PERSIST_SESSIONS=0` turns the feature off.
+会话以原子方式写成 JSON（最近 60 条消息、计划、改过的文件、最近的工具调用、最新交接摘要），
+Windows 下保存在 `%LOCALAPPDATA%\museai-acp\sessions`，其他平台在
+`${XDG_STATE_HOME:-~/.local/state}/museai-acp/sessions`。适配器实现了 ACP `session/list` 和 `session/load`：
+客户端会收到对话与计划的回放，下一条消息在新线程上带着交接内容继续。恢复时，持久化的 `auto` 审批会重置为你配置的默认值。
+`/sessions` 列出当前文件夹最近的会话。超过 30 天或总数超过 200 的记录会被清理；
+设置 `MUSEAI_PERSIST_SESSIONS=0` 可关闭此功能。
 
-### Client MCP servers
+### 客户端 MCP 服务
 
-MCP servers that the client passes in `session/new` (stdio, Streamable HTTP, SSE) are connected per
-session and exposed as `mcp__<server>__<tool>`, for example
-`<muse_tool name="mcp__codeg-mcp__get_session_info">{}</muse_tool>`. Tools annotated `readOnlyHint` run
-without a prompt under `ask`; others ask first; `read_only` allows only read-only tools. `/status` shows
-each server's state, tool count and any connection error. Loopback endpoints bypass the system proxy.
+客户端在 `session/new` 中传入的 MCP 服务（stdio、Streamable HTTP、SSE）会按会话连接，并以
+`mcp__<服务名>__<工具名>` 暴露，例如 `<muse_tool name="mcp__codeg-mcp__get_session_info">{}</muse_tool>`。
+声明了 `readOnlyHint` 的工具在 `ask` 下直接执行，其余先询问；`read_only` 只允许只读工具。
+`/status` 显示每个服务的连接状态、工具数和错误原因。本机回环地址的服务不走系统代理。
 
-### Project instructions and `@file` context
+### 项目指令与 `@文件`
 
-On session start the adapter loads `~/.museai-acp/AGENTS.md`, then `AGENTS.md`, `CLAUDE.md` and
-`MUSE.md` from the workspace up to the git root (16 KiB per file, 32 KiB total), and re-injects them
-after every compaction. `/memory` lists what was loaded; `/memory reload` refreshes it.
+会话启动时加载 `~/.museai-acp/AGENTS.md`，再从工作区向上直到 git 根目录加载 `AGENTS.md`、`CLAUDE.md`、`MUSE.md`
+（单文件 16 KiB，合计 32 KiB），并在每次压缩后重新注入。`/memory` 查看已加载的文件，`/memory reload` 重新读取。
 
-`@file` references from the client arrive as ACP resources: embedded text is inlined, links to small text
-files inside the workspace are read and inlined, and anything larger is referenced so the agent can
-`read_file` it.
+客户端 `@` 的文件以 ACP 资源形式传入：内嵌文本直接内联；指向工作区内小文本文件的链接会读取后内联；
+更大的文件只给出引用，由模型按需 `read_file`。
 
-### What `cloud_muse` can do
+### `cloud_muse` 实测能力
 
-Verified on a real account, one prompt per capability: web browsing (fetched a page and returned its
-heading), Goals/Tasks, Muse Mail, and image generation (~21 s). Video generation is not claimed.
-Image turns are slow, so give your client a generous timeout.
+在真实账号上逐项验证过：网页浏览（抓取页面并返回标题）、Goals/Tasks、Muse Mail、图像生成（约 21 秒）。
+视频生成未经验证，不作承诺。图像类回合较慢，请给客户端留足超时时间。
 
-## Client setup
+## 客户端配置
 
 ### Codeg
 
 ```bash
-museai-acp print-codeg-config --npx     # npm distribution (recommended), no Python
-museai-acp print-codeg-config           # uvx, pointing at a local checkout
-museai-acp print-codeg-config --mock    # offline, no account
+museai-acp print-codeg-config --npx     # npm 分发（推荐），无需 Python
+museai-acp print-codeg-config           # uvx，指向本地仓库
+museai-acp print-codeg-config --mock    # 离线模拟，无需账号
 ```
 
-Paste the output into **Codeg → Settings → Agents → Add custom agent → JSON** (or the **分发信息 (JSON)**
-box when editing an existing agent). The npm form:
+把输出粘贴到 **Codeg → 设置 → 智能体 → 添加自定义智能体 → JSON**（已有智能体则粘贴到**编辑智能体**的
+**分发信息 (JSON)** 框）。npm 形式如下：
 
 ```json
 {
@@ -270,22 +266,21 @@ box when editing an existing agent). The npm form:
 }
 ```
 
-The version is pinned on purpose, so a later release cannot silently change what an existing config
-runs. Click **安装** once after adding it; Codeg installs the package and the version badge clears.
+版本号是有意锁定的，以免新版本悄悄改变已有配置的行为。添加后点一次**安装**，Codeg 会安装该包，版本提示随即消失。
 
 <details>
-<summary>Notes learned the hard way</summary>
+<summary>踩坑记录</summary>
 
-- `npx` distributions take `package` plus optional `args`/`env` — no `cmd` key.
-- `uvx` needs a local path, not the bare name: the Python package is not on PyPI.
-- A `binary` distribution requires an `archive` URL; a bare local command is rejected with HTTP 422.
-- If the version check still shows "未安装" after installing, restart Codeg (it caches its npm prefix).
+- `npx` 分发只有 `package` 和可选的 `args`/`env`，没有 `cmd` 字段。
+- `uvx` 需要填本地路径而不是包名：Python 包没有发布到 PyPI。
+- `binary` 分发必须提供 `archive` 下载地址，只填本地命令会被拒绝（HTTP 422）。
+- 安装后版本检查仍显示"未安装"时，重启 Codeg（它缓存了 npm 前缀）。
 
 </details>
 
 ### Zed
 
-In `~/.config/zed/settings.json`:
+在 `~/.config/zed/settings.json` 中：
 
 ```json
 {
@@ -295,183 +290,172 @@ In `~/.config/zed/settings.json`:
 }
 ```
 
-### Any other ACP client
+### 其他 ACP 客户端
 
-Point it at `museai-acp` as the agent command. It speaks ACP v1 over stdio: one JSON-RPC 2.0 message per
-line on stdout, all logging on stderr.
+把智能体命令设为 `museai-acp` 即可。它通过 stdio 说 ACP v1：stdout 每行一条 JSON-RPC 2.0 消息，所有日志都走 stderr。
 
-## Configuration
+## 配置项
 
-Every setting is an environment variable, so it can be set in the client's `env` block.
+所有设置都是环境变量，可以写在客户端的 `env` 配置里。
 
 <details open>
-<summary><b>General</b></summary>
+<summary><b>通用</b></summary>
 
-| Variable | Default | Meaning |
+| 变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `MUSEAI_MODE` | `local_coding` | Initial mode: `local_coding` or `cloud_muse`. |
-| `MUSEAI_APPROVAL_MODE` | `ask` | Initial approval policy: `ask`, `read_only`, `auto`. |
-| `MUSEAI_ALLOW_OUTSIDE_CWD` | `false` | Escape hatch for the path sandbox. Leave it off. |
-| `MUSEAI_PROJECT_INSTRUCTIONS` | `true` | Load `AGENTS.md` / `CLAUDE.md` / `MUSE.md`. |
-| `MUSEAI_PERSIST_SESSIONS` | `true` | Persist sessions and advertise `session/load` and `session/list`. |
-| `MUSEAI_STATE_DIR` | platform default | Where sessions are stored. |
-| `MUSEAI_MOCK` | `false` | Same as `--mock`. |
-| `MUSEAI_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`. |
+| `MUSEAI_MODE` | `local_coding` | 初始模式：`local_coding` 或 `cloud_muse`。 |
+| `MUSEAI_APPROVAL_MODE` | `ask` | 初始审批策略：`ask`、`read_only`、`auto`。 |
+| `MUSEAI_ALLOW_OUTSIDE_CWD` | `false` | 路径沙箱的逃生口，建议保持关闭。 |
+| `MUSEAI_PROJECT_INSTRUCTIONS` | `true` | 是否加载 `AGENTS.md` / `CLAUDE.md` / `MUSE.md`。 |
+| `MUSEAI_PERSIST_SESSIONS` | `true` | 是否持久化会话并声明 `session/load`、`session/list`。 |
+| `MUSEAI_STATE_DIR` | 平台默认 | 会话存储目录。 |
+| `MUSEAI_MOCK` | `false` | 等同 `--mock`。 |
+| `MUSEAI_LOG_LEVEL` | `INFO` | `DEBUG`、`INFO`、`WARNING`、`ERROR`。 |
 
 </details>
 
 <details>
-<summary><b>Long tasks and context</b></summary>
+<summary><b>长任务与上下文</b></summary>
 
-| Variable | Default | Meaning |
+| 变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `MUSEAI_MAX_TOOL_ROUNDS` | `200` | Tool batches per request (1–10000). |
-| `MUSEAI_MAX_TOOL_STEPS` | `600` | Tool calls per request (1–100000); plan/completion tools excluded. |
-| `MUSEAI_MAX_CALLS_PER_ROUND` | `12` | Calls executed per batch (1–32); the rest are deferred. |
-| `MUSEAI_MAX_IDLE_CONTINUES` | `3` | Consecutive no-progress continuations while a plan is open. |
-| `MUSEAI_AUTO_NUDGE_LIMIT` | `2` | Nudges for "said it, didn't do it" replies outside a plan (0–4). |
-| `MUSEAI_COMPLETION_PROBE_LIMIT` | `2` | Hidden `DONE` confirmation probes per turn (0–4, 0 disables). |
-| `MUSEAI_CHECKPOINT_ROUNDS` | `20` | Progress checkpoint interval in batches (0 disables). |
-| `MUSEAI_PROTOCOL_REFRESH_ROUNDS` | `8` | Compact protocol reminder interval in batches (0 disables). |
-| `MUSEAI_COMPACT_THRESHOLD_CHARS` | `240000` | Auto-compaction threshold (0 disables; `/compact` still works). |
-| `MUSEAI_MAX_TOOL_RESULT_CHARS` | `20000` | Per-result cap before it is sent upstream. |
-| `MUSEAI_MAX_TOOL_BATCH_BYTES` | `32000` | Byte budget shared by one batch of tool results. |
-| `MUSEAI_MAX_UPSTREAM_MESSAGE_BYTES` | `60000` | Hard cap for any single upstream message (gateway frame limit). |
+| `MUSEAI_MAX_TOOL_ROUNDS` | `200` | 每次请求的工具批次上限（1–10000）。 |
+| `MUSEAI_MAX_TOOL_STEPS` | `600` | 每次请求的工具调用上限（1–100000），计划与完成工具不计入。 |
+| `MUSEAI_MAX_CALLS_PER_ROUND` | `12` | 每批执行的调用数（1–32），超出部分顺延到下一批。 |
+| `MUSEAI_MAX_IDLE_CONTINUES` | `3` | 计划未完成时，连续无进展续推次数上限。 |
+| `MUSEAI_AUTO_NUDGE_LIMIT` | `2` | 无计划时对"只说不做"回复的催促次数（0–4）。 |
+| `MUSEAI_COMPLETION_PROBE_LIMIT` | `2` | 每轮隐藏 `DONE` 确认探针次数（0–4，0 关闭）。 |
+| `MUSEAI_CHECKPOINT_ROUNDS` | `20` | 进度检查点间隔（批，0 关闭）。 |
+| `MUSEAI_PROTOCOL_REFRESH_ROUNDS` | `8` | 精简协议提醒间隔（批，0 关闭）。 |
+| `MUSEAI_COMPACT_THRESHOLD_CHARS` | `240000` | 自动压缩阈值（0 关闭，`/compact` 仍可用）。 |
+| `MUSEAI_MAX_TOOL_RESULT_CHARS` | `20000` | 单条工具结果发往上游前的字符上限。 |
+| `MUSEAI_MAX_TOOL_BATCH_BYTES` | `32000` | 一批工具结果共享的字节预算。 |
+| `MUSEAI_MAX_UPSTREAM_MESSAGE_BYTES` | `60000` | 单条上游消息的硬上限（网关帧限制）。 |
 
 </details>
 
 <details>
-<summary><b>Tools</b></summary>
+<summary><b>工具</b></summary>
 
-| Variable | Default | Meaning |
+| 变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `MUSEAI_READ_LIMIT_BYTES` | `131072` | Byte cap for `read_file`. |
-| `MUSEAI_SHELL_TIMEOUT_SEC` | `120` | Default and maximum timeout for `run_shell` (1–600); also the MCP call timeout. |
-| `MUSEAI_SHELL_OUTPUT_LIMIT` | `8000` | Characters of shell (and MCP) output kept. |
-| `MUSEAI_LIST_MAX_DEPTH` | `3` | Ceiling for `list_files` depth. |
-| `MUSEAI_MCP_CONNECT_TIMEOUT_SEC` | `15` | Connection timeout per client MCP server. |
+| `MUSEAI_READ_LIMIT_BYTES` | `131072` | `read_file` 的字节上限。 |
+| `MUSEAI_SHELL_TIMEOUT_SEC` | `120` | `run_shell` 默认及最大超时（1–600），也用作 MCP 调用超时。 |
+| `MUSEAI_SHELL_OUTPUT_LIMIT` | `8000` | 保留的 shell（及 MCP）输出字符数。 |
+| `MUSEAI_LIST_MAX_DEPTH` | `3` | `list_files` 深度上限。 |
+| `MUSEAI_MCP_CONNECT_TIMEOUT_SEC` | `15` | 每个客户端 MCP 服务的连接超时。 |
 
 </details>
 
 <details>
-<summary><b>Upstream and network</b></summary>
+<summary><b>上游与网络</b></summary>
 
-| Variable | Default | Meaning |
+| 变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `MUSEAI_WARM_POOL_SIZE` | `1` | Warm threads to keep (0 disables, max 2). |
-| `MUSEAI_WARM_POOL_IDLE_TTL_SEC` | `600` | Idle time before a warm thread is retired. |
-| `MUSEAI_WARM_POOL_READY_TIMEOUT_SEC` | `90` | How long a warm-up may take. |
-| `MUSEAI_MIN_INTERVAL_MS` | `800` | Minimum gap between upstream requests. |
-| `MUSEAI_REPLY_TIMEOUT_SEC` | `240` | Longest wait for a completed reply. |
-| `MUSEAI_FIRST_TOKEN_TIMEOUT_SEC` | `120` | Longest wait for any reply. |
-| `MUSEAI_REPLY_POLL_SEC` | `1.0` | Poll interval while a reply streams. |
-| `MUSEAI_COMMENTARY_GRACE_SEC` | `30` | Accept a commentary-only reply after this much silence. |
-| `MUSEAI_PROXY` | auto | Upstream proxy; defaults to `HTTPS_PROXY`, then the Windows system proxy. |
-| `MUSEAI_NO_PROXY` | — | Set to `*` to force a direct connection. |
-| `MUSE_COOKIES_FILE` | muse-cli default | Override the cookie file location. |
-| `MUSE_CLI_CONFIG_DIR` | `~/.config/muse-cli` | Override muse-cli's config directory. |
+| `MUSEAI_WARM_POOL_SIZE` | `1` | 预热线程数（0 关闭，最多 2）。 |
+| `MUSEAI_WARM_POOL_IDLE_TTL_SEC` | `600` | 预热线程空闲回收时间。 |
+| `MUSEAI_WARM_POOL_READY_TIMEOUT_SEC` | `90` | 单次预热最长耗时。 |
+| `MUSEAI_MIN_INTERVAL_MS` | `800` | 两次上游请求的最小间隔。 |
+| `MUSEAI_REPLY_TIMEOUT_SEC` | `240` | 等待完整回复的最长时间。 |
+| `MUSEAI_FIRST_TOKEN_TIMEOUT_SEC` | `120` | 等待任何回复的最长时间。 |
+| `MUSEAI_REPLY_POLL_SEC` | `1.0` | 回复流式期间的轮询间隔。 |
+| `MUSEAI_COMMENTARY_GRACE_SEC` | `30` | 只有 commentary 消息、沉默这么久后将其作为回复。 |
+| `MUSEAI_PROXY` | 自动 | 上游代理；默认取 `HTTPS_PROXY`，其次 Windows 系统代理。 |
+| `MUSEAI_NO_PROXY` | — | 设为 `*` 强制直连。 |
+| `MUSE_COOKIES_FILE` | muse-cli 默认 | 覆盖 Cookie 文件位置。 |
+| `MUSE_CLI_CONFIG_DIR` | `~/.config/muse-cli` | 覆盖 muse-cli 配置目录。 |
 
 </details>
 
-## Commands
+## 命令
 
-### CLI
+### 命令行
 
-| Command | Effect |
+| 命令 | 作用 |
 | :--- | :--- |
-| `museai-acp` | Run the ACP agent over stdio (what clients launch). |
-| `museai-acp login` / `whoami` / `logout` | Save and verify, check, or remove the muse.ai login. |
-| `museai-acp print-codeg-config [--npx\|--mock]` | Print a Codeg agent configuration. |
-| `museai-acp cleanup [--dry-run\|--all]` | Delete leftover scratch threads (by default only those older than 10 minutes). |
-| `museai-acp --selftest` | Offline checks plus a live login check; JSON output, non-zero exit on failure. |
-| `museai-acp --mock` | Run against the offline mock upstream. |
+| `museai-acp` | 以 stdio 运行 ACP 智能体（客户端启动的就是它）。 |
+| `museai-acp login` / `whoami` / `logout` | 保存并校验 / 检查 / 删除 muse.ai 登录。 |
+| `museai-acp print-codeg-config [--npx\|--mock]` | 输出 Codeg 智能体配置。 |
+| `museai-acp cleanup [--dry-run\|--all]` | 删除遗留的临时线程（默认只删 10 分钟以前的）。 |
+| `museai-acp --selftest` | 离线自检加真实登录检查，输出 JSON，失败时非零退出。 |
+| `museai-acp --mock` | 使用离线模拟上游运行。 |
 
-### Slash commands (in the chat)
+### 斜杠命令（在对话中使用）
 
-| Command | Effect |
+| 命令 | 作用 |
 | :--- | :--- |
-| `/status` | Version, mode, approval, limits, context usage, MCP servers, instructions, background shells, login. |
-| `/mode local_coding` \| `/mode cloud_muse` | Switch mode. |
-| `/compact` | Compact the context now and continue on a fresh thread. |
-| `/clear` | Drop the context and plan and start a fresh thread. |
-| `/memory` \| `/memory reload` | Show or reload project instructions. |
-| `/sessions` | Recent saved sessions for this folder. |
-| `/shells` | Background shells with command, status and runtime. |
-| `/clear-pool` | Delete warm threads and rebuild the pool. |
-| `/help` | Slash commands and local tools. |
+| `/status` | 版本、模式、审批、预算、上下文用量、MCP 服务、项目指令、后台 shell、登录状态。 |
+| `/mode local_coding` \| `/mode cloud_muse` | 切换模式。 |
+| `/compact` | 立即压缩上下文，在新线程上继续。 |
+| `/clear` | 丢弃上下文和计划，换新线程重来。 |
+| `/memory` \| `/memory reload` | 查看或重新加载项目指令。 |
+| `/sessions` | 当前文件夹最近保存的会话。 |
+| `/shells` | 后台 shell 列表：命令、状态、运行时长。 |
+| `/clear-pool` | 删除预热线程并重建线程池。 |
+| `/help` | 斜杠命令和本地工具说明。 |
 
-## Security model
+## 安全模型
 
-- **Path sandbox.** Every path is resolved with `realpath` and must stay inside the session folder;
-  `../` traversal and symlinks pointing outside are rejected after link resolution.
-- **Read-only whitelist.** `ls`, `cat`, `grep`, `git status`, `python --version` and similar run without a
-  prompt in `ask` only after path validation. Anything containing `|`, `;`, `&&`, `>`, `$()` or backticks
-  is never auto-approved.
-- **Writes are previewed.** Edits show their hunks before approval and are applied atomically.
-- **Global environment changes always ask.** `pip install` outside a virtualenv, `uv pip install --system`,
-  `npm install -g`, `choco`/`winget`/`scoop install` require confirmation even in `auto`.
-- **SSRF guard.** `web_fetch` refuses private, loopback and link-local targets in `auto` and asks in `ask`;
-  redirects are checked hop by hop. Names that resolve only into `198.18.0.0/15` (TUN/fake-ip proxies) are
-  treated as public.
-- **No credential exposure.** Cookies and tokens never enter a prompt, a log line or a client message;
-  sensitive keys in client metadata are redacted.
-- **Bounded blast radius.** Per-request budgets, truncated output, and process trees killed on timeout,
-  cancellation or session close.
+- **路径沙箱。** 所有路径先经 `realpath` 解析，必须位于会话文件夹内；`../` 穿越和指向外部的符号链接
+  都在解析链接之后被拒绝。
+- **只读白名单。** `ls`、`cat`、`grep`、`git status`、`python --version` 等命令通过路径校验后，在 `ask` 下无需确认；
+  含 `|`、`;`、`&&`、`>`、`$()` 或反引号的命令一律不自动放行。
+- **写入先预览。** 修改在审批前逐块展示，批准后原子写入。
+- **全局环境变更必须确认。** 虚拟环境之外的 `pip install`、`uv pip install --system`、`npm install -g`、
+  `choco`/`winget`/`scoop install`，即使在 `auto` 下也会询问。
+- **SSRF 防护。** `web_fetch` 在 `auto` 下拒绝私有、回环、链路本地地址，在 `ask` 下询问；重定向逐跳校验。
+  只解析到 `198.18.0.0/15` 的域名（TUN / fake-ip 代理）视为公网地址。
+- **不暴露凭据。** Cookie 和令牌永远不会进入提示词、日志或客户端消息；客户端元数据中的敏感字段会被脱敏。
+- **影响范围有界。** 每次请求有预算，输出会截断，超时、取消或会话关闭时整棵进程树都会被结束。
 
-## Risks and scope
+## 风险与适用范围
 
 > [!WARNING]
-> `museai-acp` reaches muse.ai through an **unofficial, reverse-engineered gateway** (via `muse-cli`).
-> It is not endorsed by Meta or muse.ai and may stop working at any time.
+> `museai-acp` 通过**非官方、逆向得来的网关**（经由 `muse-cli`）访问 muse.ai，
+> 与 Meta 或 muse.ai 没有任何关联，随时可能失效。
 
-- **Personal, interactive use only.** One person, one account. Not for batch jobs, multiple users or a
-  production backend.
-- **Be gentle with the API.** Defaults are conservative: one request at a time, an 800 ms minimum gap,
-  bounded retries, no retry on authentication errors.
-- **Your quota, your responsibility.** Every prompt spends your own allowance.
-- **The sandbox protects your files, not your account.** It limits what the model can do locally; it does
-  not make the upstream service trustworthy.
-- **`auto` means auto.** Use it only in a folder you are happy to have modified.
+- **仅限个人交互式使用。** 一个人、一个账号。不要用于批量任务、多人共享或生产后端。
+- **对 API 温柔一点。** 默认配置很保守：同一时间只发一个请求，最小间隔 800 毫秒，重试有上限，认证错误不重试。
+- **额度自负。** 每条消息消耗的都是你自己账号的额度。
+- **沙箱保护的是文件，不是账号。** 它限制模型在本地能做什么，但不能让上游服务变得可信。
+- **`auto` 就是全自动。** 只在你不介意被修改的文件夹里使用。
 
-## Troubleshooting
+## 常见问题
 
 <details>
-<summary><b>Login succeeds but chats time out</b></summary>
+<summary><b>登录成功，但对话一直超时</b></summary>
 
-You are probably behind a proxy. `curl_cffi` (used by `muse-cli`) ignores the Windows system proxy on its
-own; the adapter sets it at the libcurl level from `MUSEAI_PROXY`, `HTTPS_PROXY`/`ALL_PROXY`, or the
-Windows registry. Check `/status` and `museai-acp --selftest`.
+多半是需要代理。`muse-cli` 使用的 `curl_cffi` 自身不读取 Windows 系统代理；适配器会按 `MUSEAI_PROXY`、
+`HTTPS_PROXY`/`ALL_PROXY`、Windows 注册表的顺序找到代理并在 libcurl 层设置。可用 `/status` 和
+`museai-acp --selftest` 排查。
 
 </details>
 
 <details>
-<summary><b>Codeg still runs an old version after updating a local checkout</b></summary>
+<summary><b>更新了本地仓库，Codeg 却还在跑旧版本</b></summary>
 
-With a `uvx` distribution pointing at a folder, uv reuses the built wheel while the version number is
-unchanged. Delete the `archive-v0` entries containing `museai_acp` under `uv cache dir`, then run
-`uv cache clean museai-acp`, and start a new session.
-
-</details>
-
-<details>
-<summary><b><code>npm install</code> warns that install scripts were skipped</b></summary>
-
-That is fine. If npm blocks the postinstall (`--ignore-scripts`, `allow-scripts`, or `npx`), the launcher
-downloads the binary on first run. Behind a proxy the installer honours `HTTPS_PROXY`;
-`MUSEAI_ACP_RELEASE_BASE` points it at a mirror. Downloads resume after dropped connections and are
-verified against the published SHA-256.
+使用指向本地文件夹的 `uvx` 分发时，只要版本号不变，uv 会复用已构建的 wheel。删除 `uv cache dir` 下
+`archive-v0` 中包含 `museai_acp` 的目录，再执行 `uv cache clean museai-acp`，然后新开会话。
 
 </details>
 
 <details>
-<summary><b>Scratch threads left in my muse.ai account</b></summary>
+<summary><b><code>npm install</code> 提示安装脚本被跳过</b></summary>
 
-A crash or a killed process cannot clean up after itself. Run `museai-acp cleanup --dry-run` to see them
-and `museai-acp cleanup` to delete them.
+不影响使用。如果 npm 拦截了 postinstall（`--ignore-scripts`、`allow-scripts` 或 `npx`），启动器会在首次运行时
+自行下载二进制。需要代理时安装器读取 `HTTPS_PROXY`；`MUSEAI_ACP_RELEASE_BASE` 可指向镜像。
+下载支持断点续传，并按发布的 SHA-256 校验。
 
 </details>
 
-## Development
+<details>
+<summary><b>muse.ai 账号里残留了临时线程</b></summary>
+
+进程崩溃或被强杀时来不及清理。运行 `museai-acp cleanup --dry-run` 查看，`museai-acp cleanup` 删除。
+
+</details>
+
+## 开发
 
 ```bash
 git clone https://github.com/ana52070/museai-acp
@@ -480,48 +464,46 @@ uv sync --all-extras
 uv run ruff check .
 uv run pytest -q
 uv run museai-acp --selftest
-uv run python scripts/e2e_codeg_browser.py   # offline E2E replay, no account needed
+uv run python scripts/e2e_codeg_browser.py   # 离线 E2E 回放，无需账号
 ```
 
-Alternative installs: `uv tool install git+https://github.com/ana52070/museai-acp@v0.2.0` (Python 3.11+).
-Prebuilt binaries are published for Windows x64, macOS Intel, macOS Apple Silicon and Linux x64.
+其他安装方式：`uv tool install git+https://github.com/ana52070/museai-acp@v0.2.0`（需要 Python 3.11+）。
+预编译二进制覆盖 Windows x64、macOS Intel、macOS Apple Silicon 和 Linux x64。
 
 <details>
-<summary>Source layout</summary>
+<summary>源码结构</summary>
 
 ```
 src/museai_acp/
-  acp_server.py      ACP lifecycle, modes, approval, tool loop, slash commands
-  transport.py       thin adapter over muse-cli's Noise gateway, retries, reply assembly
-  thread_pool.py     warm thread pool and guaranteed cleanup
-  parser.py          streaming <muse_tool> parser
-  tools.py           local tools and unified diffs
-  background.py      background shells with bounded output
-  web.py             web_fetch with SSRF guard
-  mcp_hub.py         client MCP bridge
-  compaction.py      handoff summaries, size budgets
-  session_store.py   session persistence
-  project_context.py project instructions and @file expansion
-  security.py        path sandbox, command policy
-  prompts.py         system prompts and harness notices
-  config.py          environment configuration
+  acp_server.py      ACP 生命周期、模式、审批、工具循环、斜杠命令
+  transport.py       muse-cli Noise 网关薄封装、重试、回复组装
+  thread_pool.py     预热线程池与可靠清理
+  parser.py          流式 <muse_tool> 解析器
+  tools.py           本地工具与统一 diff
+  background.py      输出有界的后台 shell
+  web.py             带 SSRF 防护的 web_fetch
+  mcp_hub.py         客户端 MCP 桥接
+  compaction.py      交接摘要与大小预算
+  session_store.py   会话持久化
+  project_context.py 项目指令与 @文件展开
+  security.py        路径沙箱与命令策略
+  prompts.py         系统提示词与调度提示
+  config.py          环境变量配置
   cli.py, selftest.py, mock_gateway.py, proxy.py, auth.py
 ```
 
 </details>
 
-## Acknowledgements
+## 致谢
 
-- [**LINUX DO**](https://linux.do) — thanks to the LINUX DO community for the discussion, feedback and
-  encouragement that shaped this project. 感谢 L 站的佬友们！
-- [nikships/muse-cli](https://github.com/nikships/muse-cli) — the Noise-XX WebSocket transport this
-  adapter is built on.
-- [www222fff/muse2api](https://github.com/www222fff/muse2api) — the warm-thread idea.
-- [Agent Client Protocol](https://agentclientprotocol.com) and its Python SDK, and the
-  [Model Context Protocol](https://modelcontextprotocol.io) Python SDK.
-- [Codeg](https://github.com/spacering-net/codeg) and [Zed](https://zed.dev) for being great ACP clients.
+- [**LINUX DO**](https://linux.do)——感谢 L 站佬友们的讨论、反馈和鼓励，这个项目在社区里成长起来。
+  真诚、友善、团结、专业，共建你我引以为荣之社区。
+- [nikships/muse-cli](https://github.com/nikships/muse-cli)——本项目所依赖的 Noise-XX WebSocket 传输层。
+- [www222fff/muse2api](https://github.com/www222fff/muse2api)——预热线程的思路来源。
+- [Agent Client Protocol](https://agentclientprotocol.com) 及其 Python SDK，以及
+  [Model Context Protocol](https://modelcontextprotocol.io) Python SDK。
+- [Codeg](https://github.com/spacering-net/codeg) 和 [Zed](https://zed.dev)——优秀的 ACP 客户端。
 
-## License
+## 许可证
 
-[MIT](LICENSE). muse.ai, Meta and other names are trademarks of their respective owners; this project is
-an independent, unofficial client.
+[MIT](LICENSE)。muse.ai、Meta 等名称归各自所有者所有；本项目是独立的非官方客户端。
