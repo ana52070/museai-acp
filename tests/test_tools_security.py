@@ -350,6 +350,66 @@ def test_auto_mode_allows_everything():
     ) is True
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pip install pytest",
+        "pip3 install requests",
+        "pip.exe install pytest",
+        "python -m pip install pytest",
+        "py -3 -m pip install pytest",
+        "uv pip install --system pytest",
+        "uv --quiet pip install --system pytest",
+        "npm install -g typescript",
+        "npm i -g typescript",
+        "npm install --global typescript",
+        "npm install --location=global typescript",
+        "npm install --location global typescript",
+        "pnpm add -g typescript",
+        "yarn global add typescript",
+        "choco install git",
+        "winget install Git.Git",
+        "scoop install ripgrep",
+        "echo ok && pip install pytest",
+    ],
+)
+def test_global_env_mutations_require_approval_even_in_auto(command: str):
+    from museai_acp.security import describe_denial, global_env_mutation_reason
+
+    reason = global_env_mutation_reason(command)
+    assert reason is not None and "rolled back" in reason
+    assert classify_command(command).allowed is False
+    assert should_auto_approve("run_shell", mode=ApprovalMode.ASK, command=command) is False
+    assert should_auto_approve("run_shell", mode=ApprovalMode.AUTO, command=command) is False
+    assert should_auto_approve("run_shell", mode=ApprovalMode.READ_ONLY, command=command) is False
+    assert describe_denial("run_shell", mode=ApprovalMode.AUTO, command=command) == reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "uv pip install pytest",
+        "uv run pytest -q",
+        "npm install",
+        "npm install lodash",
+        "npm i --save-dev vitest",
+        r".venv\Scripts\pip install pytest",
+        ".venv/bin/pip install pytest",
+        r".venv\Scripts\python.exe -m pip install pytest",
+        "pip install --target ./vendor requests",
+        "pip install -t ./vendor requests",
+        "pip install --require-virtualenv pytest",
+        "pip list",
+        "winget search python",
+    ],
+)
+def test_local_env_commands_are_not_treated_as_global_mutations(command: str):
+    from museai_acp.security import global_env_mutation_reason
+
+    assert global_env_mutation_reason(command) is None
+    assert should_auto_approve("run_shell", mode=ApprovalMode.AUTO, command=command) is True
+
+
 def test_approval_mode_parse():
     assert ApprovalMode.parse("ask") is ApprovalMode.ASK
     assert ApprovalMode.parse("READ_ONLY") is ApprovalMode.READ_ONLY
@@ -807,7 +867,7 @@ def test_shell_callback_failure_is_ignored(workspace: Path):
 def test_harness_defaults_and_env(monkeypatch):
     fields = {"max_tool_rounds": (200, 1, 10000), "max_tool_steps": (600, 1, 100000),
               "max_calls_per_round": (12, 1, 32), "shell_timeout_sec": (120, 1, 600),
-              "auto_nudge_limit": (2, 0, 4)}
+              "auto_nudge_limit": (2, 0, 4), "completion_probe_limit": (2, 0, 4)}
     for name in (*fields, "read_limit_bytes"):
         monkeypatch.delenv("MUSEAI_" + name.upper(), raising=False)
     defaults = Config(cookies_file=Path("cookies"), tokens_file=Path("tokens"), muse_config_file=Path("config"))

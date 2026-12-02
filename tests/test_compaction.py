@@ -395,7 +395,7 @@ def test_compaction_commands_over_stdio(tmp_path):
         "MUSEAI_COMPACT_THRESHOLD_CHARS": "1000",
         "LONG_TASK_TRACE": str(trace),
         "LONG_TASK_REPLIES": json.dumps([
-            tool("list_files"), SUMMARY, "完成。", SUMMARY, "全新对话。",
+            tool("list_files"), SUMMARY, "完成。", "DONE", SUMMARY, "全新对话。", "DONE",
         ]),
     })
     try:
@@ -403,12 +403,14 @@ def test_compaction_commands_over_stdio(tmp_path):
         sid = client.new_session(str(tmp_path))["result"]["sessionId"]
         assert client.prompt(sid, "查看目录")["result"]["stopReason"] == "end_turn"
         text = collect_text(client.drain_notifications(timeout=0.2))
-        assert "Context compacted" in text and SUMMARY not in text
+        assert "Context compacted" in text and SUMMARY not in text and "DONE" not in text
         assert client.prompt(sid, "/compact")["result"]["stopReason"] == "end_turn"
         assert client.prompt(sid, "/clear")["result"]["stopReason"] == "end_turn"
         assert client.prompt(sid, "新目标")["result"]["stopReason"] == "end_turn"
+        assert "DONE" not in collect_text(client.drain_notifications(timeout=0.2))
         messages = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
         assert "[CONTEXT HANDOFF]" in messages[2]
+        assert "[CONTEXT HANDOFF]" not in messages[-2]
         assert "[CONTEXT HANDOFF]" not in messages[-1]
     finally:
         client.close()

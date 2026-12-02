@@ -24,6 +24,7 @@ DEFAULT_MIN_INTERVAL_MS = 800
 DEFAULT_MAX_TOOL_ROUNDS = 200
 DEFAULT_MAX_CALLS_PER_ROUND = 12
 DEFAULT_AUTO_NUDGE_LIMIT = 2
+DEFAULT_COMPLETION_PROBE_LIMIT = 2
 DEFAULT_MAX_TOOL_STEPS = 600
 DEFAULT_READ_LIMIT_BYTES = 128 * 1024
 DEFAULT_SHELL_OUTPUT_LIMIT = 8000
@@ -93,6 +94,7 @@ class Config:
     max_tool_rounds: int = DEFAULT_MAX_TOOL_ROUNDS
     max_calls_per_round: int = DEFAULT_MAX_CALLS_PER_ROUND
     auto_nudge_limit: int = DEFAULT_AUTO_NUDGE_LIMIT
+    completion_probe_limit: int = DEFAULT_COMPLETION_PROBE_LIMIT
     max_tool_steps: int = DEFAULT_MAX_TOOL_STEPS
     max_idle_continues: int = 3
     checkpoint_rounds: int = 20
@@ -171,6 +173,9 @@ def load_config() -> Config:
         ),
         auto_nudge_limit=_env_int(
             "MUSEAI_AUTO_NUDGE_LIMIT", DEFAULT_AUTO_NUDGE_LIMIT, minimum=0, maximum=4
+        ),
+        completion_probe_limit=_env_int(
+            "MUSEAI_COMPLETION_PROBE_LIMIT", DEFAULT_COMPLETION_PROBE_LIMIT, minimum=0, maximum=4
         ),
         max_tool_steps=_env_int(
             "MUSEAI_MAX_TOOL_STEPS", DEFAULT_MAX_TOOL_STEPS, minimum=1, maximum=100000

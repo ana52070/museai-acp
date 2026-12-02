@@ -1,7 +1,9 @@
 """通过 ACP stdio 驱动长程任务脚本并记录上游输入。"""
 import asyncio
 import json
+import logging
 import os
+import sys
 from pathlib import Path
 
 import acp
@@ -33,6 +35,11 @@ class ScriptedUpstream(MockUpstream):
 
 async def main():
     config = load_config()
+    if os.environ.get("MUSEAI_LOG_LEVEL"):
+        logging.basicConfig(
+            stream=sys.stderr,
+            level=getattr(logging, config.log_level, logging.INFO),
+        )
     upstream = ScriptedUpstream(config)
     await upstream.start()
     agent = MuseAIAgent(config, upstream)

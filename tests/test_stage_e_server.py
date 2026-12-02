@@ -89,6 +89,35 @@ async def test_web_gate_host_trust_and_private_policy(tmp_path):
         await agent.aclose()
 
 
+async def test_web_gate_fake_ip_proxy_policy(tmp_path, monkeypatch):
+    import socket
+
+    agent, _, _ = await make_agent(tmp_path)
+    try:
+        sid = (await agent.new_session(str(tmp_path))).session_id
+        session = agent._sessions[sid]
+        session.approval = ApprovalMode.AUTO
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.1.192", 443)),
+        ])
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy"):
+            monkeypatch.delenv(key, raising=False)
+
+        approved, reason = await agent._gate(session, call("web_fetch", url="https://example.com/a"), "id", "fetch")
+        assert not approved and "fake-ip" in reason.lower() and "proxy" in reason.lower()
+
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:11451")
+        monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,::1,[::1]")
+        approved, reason = await agent._gate(session, call("web_fetch", url="https://example.com/a"), "id", "fetch")
+        assert approved and reason == ""
+
+        for bad in ("http://198.18.1.192/a", "http://printer.local/a"):
+            approved, _ = await agent._gate(session, call("web_fetch", url=bad), "id", "fetch")
+            assert not approved
+    finally:
+        await agent.aclose()
+
+
 def test_prompt_new_tools_and_mcp_anchor():
     LOCAL_CODING_PROMPT.encode("ascii")
     tools = ("glob_files", "write_file", "shell_output", "kill_shell", "web_fetch")
@@ -99,9 +128,43 @@ def test_prompt_new_tools_and_mcp_anchor():
     augmented = build_system_prompt("local_coding", "ask", ".", mcp_tools={metadata.name: metadata})
     assert "plus the MCP tools listed below" not in plain
     assert "plus the MCP tools listed below" in augmented
+    assert "Never install packages globally" in plain
+    assert "uv run" in plain
     for name in tools:
         assert name in plain and name in augmented
         assert name in progress_notice([], refresh=True)
+
+
+async def test_global_env_mutation_prompts_even_in_auto_and_trusted(tmp_path):
+    agent, _, _ = await make_agent(tmp_path)
+    permissions = []
+
+    async def permission(**kwargs):
+        permissions.append(kwargs)
+        return SimpleNamespace(outcome=SimpleNamespace(outcome="selected", option_id="allow_always"))
+
+    agent._conn.request_permission = permission
+    try:
+        sid = (await agent.new_session(str(tmp_path))).session_id
+        session = agent._sessions[sid]
+        session.approval = ApprovalMode.AUTO
+        session.trusted.update({"run_shell:pip", "run_shell:uv", "run_shell:npm", "run_shell:python"})
+
+        for cmd in ("pip install pytest", "uv pip install --system pytest", "npm install -g typescript"):
+            approved, _ = await agent._gate(session, call("run_shell", command=cmd), "id", "execute")
+            assert approved
+            preview = permissions[-1]["tool_call"].content[0].content.text
+            assert "Manual approval required (even in auto mode)" in preview
+            assert "rolled back" in preview
+
+        assert len(permissions) == 3
+        approved, _ = await agent._gate(session, call("run_shell", command="pip install pytest"), "id2", "execute")
+        assert approved and len(permissions) == 4
+
+        approved, _ = await agent._gate(session, call("run_shell", command="uv pip install pytest"), "id3", "execute")
+        assert approved and len(permissions) == 4
+    finally:
+        await agent.aclose()
 
 
 @pytest.mark.parametrize("action", ["close_session", "aclose", "load_session"])
@@ -264,5 +327,66 @@ async def test_prompt_retry_exhausted_preserves_plan_and_persistence(tmp_path, m
         assert stored is not None
         assert stored["plan"] == [{"text": "keep step", "status": "in_progress"}]
         assert stored["transcript"][0]["text"] == "hello"
+    finally:
+        await agent.aclose()
+
+
+def test_prompt_client_session_reference():
+    with_ref = build_system_prompt("local_coding", "ask", ".", client_session_ref="sessionId=214")
+    without_ref = build_system_prompt("local_coding", "ask", ".")
+    assert "- Client session reference: sessionId=214\n" in with_ref
+    assert "Client session reference" not in without_ref
+    assert with_ref.isascii()
+
+
+async def test_session_metadata_logging_redaction_truncation_and_extraction(tmp_path, caplog):
+    import logging
+
+    from museai_acp.acp_server import _format_meta_for_log
+
+    agent, upstream, _ = await make_agent(tmp_path)
+    try:
+        caplog.set_level(logging.DEBUG, logger="museai_acp.server")
+        res1 = await agent.new_session(
+            str(tmp_path),
+            _meta={
+                "sessionId": 214,
+                "authToken": "secret-token-value",
+                "nested": {"api_key": "k-123", "password": "pw", "clientSecret": "shh"},
+            },
+        )
+        s1 = agent._sessions[res1.session_id]
+        assert s1.client_session_ref == "sessionId=214"
+        assert "session/new metadata:" in caplog.text
+        assert "secret-token-value" not in caplog.text
+        assert "k-123" not in caplog.text
+        assert "shh" not in caplog.text
+        assert "***" in caplog.text
+
+        res2 = await agent.new_session(
+            str(tmp_path),
+            conversation_id="99",
+            sessionFlag=True,
+            sessionTag="not-numeric",
+        )
+        assert agent._sessions[res2.session_id].client_session_ref == "conversation_id=99"
+
+        res3 = await agent.new_session(
+            str(tmp_path),
+            _meta={"sessionFlag": True, "sessionTag": "abc", "sessionKey": "123"},
+        )
+        assert agent._sessions[res3.session_id].client_session_ref == ""
+
+        await agent.prompt(res1.session_id, [{"type": "text", "text": "hi?"}])
+        assert "- Client session reference: sessionId=214\n" in upstream.messages[-1][1]
+
+        caplog.clear()
+        await agent.load_session(str(tmp_path), res1.session_id, _meta={"conversationId": "777"})
+        assert agent._sessions[res1.session_id].client_session_ref == "conversationId=777"
+        assert "session/load metadata:" in caplog.text
+
+        long_log = _format_meta_for_log({"blob": "x" * 5000})
+        assert len(long_log.encode("utf-8")) <= 2048
+        assert long_log.endswith("...(truncated)")
     finally:
         await agent.aclose()

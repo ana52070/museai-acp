@@ -14,10 +14,13 @@ from urllib.request import getproxies_environment, proxy_bypass_environment
 
 import httpx
 
+from .proxy import windows_system_proxy
 from .tools import ToolResult, truncate_middle
 
 log = logging.getLogger(__name__)
 MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024
+_FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+_LOCAL_HOST_SUFFIXES = (".localhost", ".local")
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +29,9 @@ class UrlInfo:
     host: str
     private: bool
     addresses: tuple[str, ...]
+    via_proxy: bool = False
+    fake_ip: bool = False
+    proxy_detected: bool = False
 
 
 def normalize_host(url: str) -> str | None:
@@ -39,10 +45,57 @@ def normalize_host(url: str) -> str | None:
     return host or None
 
 
+def _is_local_hostname(host: str) -> bool:
+    return host == "localhost" or host.endswith(_LOCAL_HOST_SUFFIXES)
+
+
+def _proxy_for_url(scheme: str, host: str, proxies: dict[str, str] | None = None) -> str | None:
+    """返回该 URL 实际会走的环境代理地址；直连或绕过时返回 None。"""
+    resolved_proxies = getproxies_environment() if proxies is None else proxies
+    if not resolved_proxies or _is_local_hostname(host) or proxy_bypass_environment(host, resolved_proxies):
+        return None
+    proxy = (resolved_proxies.get(scheme.lower()) or resolved_proxies.get("all") or "").strip()
+    if not proxy:
+        return None
+    if "://" not in proxy:
+        proxy = f"http://{proxy}"
+    return proxy
+
+
+def _has_system_or_env_proxy(proxies: dict[str, str]) -> bool:
+    if any(key != "no" and str(value).strip() for key, value in proxies.items()):
+        return True
+    return windows_system_proxy() is not None
+
+
+def private_address_reason(info: UrlInfo) -> str:
+    """生成带 fake-ip / 代理诊断提示的 SSRF 拒绝原因。"""
+    if info.fake_ip:
+        addrs = ", ".join(info.addresses) or "unknown"
+        if info.proxy_detected:
+            return (
+                f"SSRF protection: DNS for {info.host} resolved to fake-ip range "
+                f"({addrs} in 198.18.0.0/15) while a proxy is configured, so this direct "
+                "request cannot verify the real target; ensure HTTP_PROXY/HTTPS_PROXY "
+                "covers this host (not bypassed by NO_PROXY) or approve in ask mode"
+            )
+        return (
+            f"SSRF protection: DNS for {info.host} resolved to benchmark/fake-ip range "
+            f"({addrs} in 198.18.0.0/15), typically caused by a TUN/fake-ip proxy without "
+            "HTTP_PROXY/HTTPS_PROXY; private/reserved addresses require explicit ask "
+            "approval and are refused in auto mode"
+        )
+    return (
+        "SSRF protection: private/loopback/link-local addresses require explicit ask "
+        "approval for this host; auto mode refuses internal network access"
+    )
+
+
 def inspect_url(url: str) -> UrlInfo:
     """校验协议、主机和全部 DNS 地址，供审批层与执行层分别调用。"""
     parsed = urlsplit(url)
-    if parsed.scheme.lower() not in {"http", "https"}:
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
         raise ValueError("web_fetch only permits http/https URLs")
     if not parsed.hostname or parsed.username is not None or parsed.password is not None:
         raise ValueError("URL requires a hostname and must not contain credentials")
@@ -53,16 +106,50 @@ def inspect_url(url: str) -> UrlInfo:
     host = normalized.host.lower().rstrip(".")
     if not host or "%" in host:
         raise ValueError("invalid URL hostname")
-    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    port = parsed.port or (443 if scheme == "https" else 80)
+    proxies = getproxies_environment()
     try:
-        addresses = (str(ipaddress.ip_address(host)),)
+        ip_literal = ipaddress.ip_address(host)
     except ValueError:
-        records = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        addresses = tuple(dict.fromkeys(record[4][0] for record in records))
+        ip_literal = None
+
+    if ip_literal is not None:
+        private = not ip_literal.is_global
+        via_proxy = (not private) and bool(_proxy_for_url(scheme, host, proxies))
+        return UrlInfo(str(normalized), host, private, (str(ip_literal),), via_proxy=via_proxy)
+
+    if _is_local_hostname(host):
+        try:
+            records = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            addresses = tuple(dict.fromkeys(record[4][0] for record in records))
+        except OSError:
+            addresses = ()
+        return UrlInfo(str(normalized), host, True, addresses, via_proxy=False)
+
+    if _proxy_for_url(scheme, host, proxies) is not None:
+        # 经由 HTTP(S) 代理请求时由代理端解析目标域名，本地 DNS（如 Clash fake-ip）不代表真实目标。
+        return UrlInfo(str(normalized), host, False, (), via_proxy=True)
+
+    records = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    addresses = tuple(dict.fromkeys(record[4][0] for record in records))
     if not addresses:
         raise ValueError(f"no addresses resolved for {host}")
-    private = any(not ipaddress.ip_address(address).is_global for address in addresses)
-    return UrlInfo(str(normalized), host, private, addresses)
+    ip_objs = [ipaddress.ip_address(address) for address in addresses]
+    private = any(not ip_obj.is_global for ip_obj in ip_objs)
+    fake_ip = bool(ip_objs) and all(
+        isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _FAKE_IP_NETWORK
+        for ip_obj in ip_objs
+    )
+    proxy_detected = _has_system_or_env_proxy(proxies) if fake_ip else False
+    return UrlInfo(
+        str(normalized),
+        host,
+        private,
+        addresses,
+        via_proxy=False,
+        fake_ip=fake_ip,
+        proxy_detected=proxy_detected,
+    )
 
 
 class _ReadableHTML(HTMLParser):
@@ -129,12 +216,25 @@ class _PinnedTLSContext(ssl.SSLContext):
 
 def _client(info: UrlInfo, remaining: float) -> httpx.Client:
     """保留环境代理；错误的 NO_PROXY 不影响抓取，也不修改进程环境。"""
-    address = next((a for a in info.addresses if ":" not in a), info.addresses[0])
-    kwargs = {"timeout": min(30.0, remaining), "follow_redirects": False,
-              "verify": _PinnedTLSContext(info.host, address)}
+    kwargs: dict[str, object] = {"timeout": min(30.0, remaining), "follow_redirects": False}
     proxies = getproxies_environment()
-    if (proxy_bypass_environment(info.host, proxies) or info.host == "localhost"
-            or all(ipaddress.ip_address(a).is_loopback for a in info.addresses)):
+    if info.via_proxy:
+        proxy = _proxy_for_url(urlsplit(info.url).scheme, info.host, proxies)
+        if not proxy:
+            raise ValueError(f"missing proxy URL for {info.host}")
+        try:
+            return httpx.Client(trust_env=False, proxy=proxy, **kwargs)
+        except (ValueError, httpx.InvalidURL, ImportError) as exc:
+            raise ValueError(f"invalid proxy configuration: {exc}") from exc
+
+    if info.addresses:
+        address = next((a for a in info.addresses if ":" not in a), info.addresses[0])
+        kwargs["verify"] = _PinnedTLSContext(info.host, address)
+    if (
+        proxy_bypass_environment(info.host, proxies)
+        or _is_local_hostname(info.host)
+        or (info.addresses and all(ipaddress.ip_address(a).is_loopback for a in info.addresses))
+    ):
         return httpx.Client(trust_env=False, **kwargs)
     try:
         return httpx.Client(**kwargs)
@@ -161,20 +261,29 @@ def web_fetch(url: str, max_chars: int = 20000, *, allow_private: bool = False) 
         deadline = time.monotonic() + 30
         for _ in range(6):
             if info.private and (not allow_private or info.host != original.host):
-                return ToolResult(False, "SSRF protection: private/loopback/link-local addresses require explicit ask approval for this host; auto mode refuses internal network access")
+                return ToolResult(False, private_address_reason(info))
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return ToolResult(False, "web_fetch timed out after 30s")
-            # 固定已检查地址，避免 httpx 再次解析主机引入 DNS rebinding。
-            address = next((a for a in info.addresses if ":" not in a), info.addresses[0])
-            endpoint = httpx.URL(info.url).copy_with(host=address)
-            parsed = urlsplit(info.url)
-            host_header = f"[{info.host}]" if ":" in info.host else info.host
-            if parsed.port is not None:
-                host_header += f":{parsed.port}"
+            if info.via_proxy:
+                request_url: str | httpx.URL = info.url
+                request_kwargs: dict[str, object] = {}
+            else:
+                if not info.addresses:
+                    return ToolResult(False, f"web_fetch failed: no addresses resolved for {info.host}")
+                # 固定已检查地址，避免 httpx 再次解析主机引入 DNS rebinding。
+                address = next((a for a in info.addresses if ":" not in a), info.addresses[0])
+                parsed = urlsplit(info.url)
+                host_header = f"[{info.host}]" if ":" in info.host else info.host
+                if parsed.port is not None:
+                    host_header += f":{parsed.port}"
+                request_url = httpx.URL(info.url).copy_with(host=address)
+                request_kwargs = {
+                    "headers": {"Host": host_header},
+                    "extensions": {"sni_hostname": info.host},
+                }
             with (_client(info, remaining) as client,
-                  client.stream("GET", endpoint, headers={"Host": host_header},
-                                extensions={"sni_hostname": info.host}) as response):
+                  client.stream("GET", request_url, **request_kwargs) as response):
                 if response.is_redirect and response.headers.get("location"):
                     info = inspect_url(urljoin(info.url, response.headers["location"]))
                     continue

@@ -133,6 +133,13 @@ Wait for results before issuing calls that depend on them.
 - Read-only shell commands (`ls`, `cat`, `git status`, `python --version`, ...)
   are auto-approved. Pipes, redirects, `;`, `&&` and `$( )` make a command
   require approval, so keep commands simple and single-purpose.
+- Never install packages globally or modify the environment outside the
+  workspace without asking the user first (e.g. global `pip install`,
+  `uv pip install --system`, `npm install -g`, system package managers like
+  `winget`/`choco`/`scoop`, or modifying PATH/registry). When a dependency or
+  tool is missing, prefer the project's existing virtual environment, `uv run`,
+  or workspace-local toolchain; if installation is still needed, explain and
+  ask the user first.
 - Prefer `edit_file` over shell heredocs for writing files.
 - Create new files with write_file; prefer edit_file for changes to existing files.
 
@@ -262,6 +269,16 @@ def auto_nudge_message(attempt: int = 1, *, incomplete_after_tools: bool = False
     )
 
 
+def completion_probe_message() -> str:
+    """Ask the upstream model to confirm completion or emit tool calls."""
+    return (
+        "[HARNESS CHECK] Your last reply contained no <muse_tool> call. "
+        "If your previous reply already fully answers the user's request "
+        "(or no local action is needed), reply with exactly `DONE` and nothing else. "
+        "Otherwise, emit the required <muse_tool> call(s) now and continue the task."
+    )
+
+
 def loop_breaker_note(tool_name: str, repeat_count: int) -> str:
     """Redirect consecutive identical failures toward a different approach."""
     safe_name = tool_name.encode("ascii", errors="backslashreplace").decode("ascii")
@@ -284,7 +301,8 @@ def budget_wrapup_message(remaining_rounds: int, remaining_steps: int) -> str:
 
 def build_system_prompt(mode: str, approval_mode: str, cwd: str,
                         platform_hint: str = "", mcp_tools=None,
-                        project_instructions: str = "") -> str:
+                        project_instructions: str = "",
+                        client_session_ref: str = "") -> str:
     """Compose the system prompt for a session."""
     if mode == "cloud_muse":
         return CLOUD_MUSE_PROMPT + (
@@ -303,6 +321,8 @@ def build_system_prompt(mode: str, approval_mode: str, cwd: str,
     parts.append(f"\n## Session context\n\n- Working directory: `{cwd}`\n")
     if platform_hint:
         parts.append(f"- Local platform: {platform_hint}\n")
+    if client_session_ref:
+        parts.append(f"- Client session reference: {client_session_ref}\n")
     note = APPROVAL_NOTES.get(approval_mode)
     if note:
         parts.append(f"\n## Approval\n\n{note}\n")
@@ -338,13 +358,15 @@ def handoff_summary_request() -> str:
 
 
 def build_mode_transition_prompt(mode: str, approval_mode: str, cwd: str, *,
-                                 include_local_rules: bool, platform_hint: str = "", mcp_tools=None) -> str:
+                                 include_local_rules: bool, platform_hint: str = "", mcp_tools=None,
+                                 client_session_ref: str = "") -> str:
     """Build a rule update when mode or approval policy changes."""
     if mode == "cloud_muse":
         message = "[System update] Mode is now cloud_muse.\n" + CLOUD_MUSE_PROMPT
     elif include_local_rules:
         return "[System update] Mode is now local_coding.\n" + build_system_prompt(
-            mode, approval_mode, cwd, platform_hint=platform_hint, mcp_tools=mcp_tools
+            mode, approval_mode, cwd, platform_hint=platform_hint, mcp_tools=mcp_tools,
+            client_session_ref=client_session_ref,
         )
     else:
         message = (

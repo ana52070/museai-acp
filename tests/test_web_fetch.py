@@ -60,7 +60,17 @@ def test_invalid_url_is_rejected(url):
     assert not result.ok
 
 
+def _clear_proxy_env(monkeypatch):
+    for key in (
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+        "http_proxy", "https_proxy", "all_proxy",
+        "NO_PROXY", "no_proxy",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
 def test_inspect_resolves_all_addresses(monkeypatch):
+    _clear_proxy_env(monkeypatch)
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [
         (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80)),
         (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", 80)),
@@ -158,6 +168,7 @@ def test_request_uses_checked_ip_and_original_host(monkeypatch):
     import httpx
 
     import museai_acp.web as module
+    _clear_proxy_env(monkeypatch)
     requests = []
     dns_calls = []
 
@@ -180,3 +191,114 @@ def test_request_uses_checked_ip_and_original_host(monkeypatch):
     assert requests[0].url.host == "93.184.216.34"
     assert requests[0].headers["host"] == "example.com"
     assert requests[0].extensions["sni_hostname"] == "example.com"
+
+
+def test_fake_ip_with_http_proxy_routes_through_proxy(monkeypatch):
+    seen_paths = []
+    real_getaddrinfo = socket.getaddrinfo
+
+    class ProxyHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen_paths.append(self.path)
+            if self.path.endswith("/redir"):
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1/secret")
+                self.end_headers()
+                return
+            data = b"via-local-proxy"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host == "example.com":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.1.192", port))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+    worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+    worker.start()
+    try:
+        _clear_proxy_env(monkeypatch)
+        monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{httpd.server_port}")
+        monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{httpd.server_port}")
+        monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,::1,[::1]")
+        monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+        info = inspect_url("http://example.com/proxied")
+        assert not info.private and info.via_proxy
+        result = web_fetch("http://example.com/proxied")
+        assert result.ok, result.output
+        assert result.output == "via-local-proxy"
+        assert seen_paths == ["http://example.com/proxied"]
+
+        blocked = web_fetch("http://example.com/redir")
+        assert not blocked.ok and "SSRF" in blocked.output
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        worker.join()
+
+
+@pytest.mark.parametrize("url", [
+    "http://127.0.0.1/a",
+    "http://10.0.0.1/a",
+    "http://192.168.1.1/a",
+    "http://169.254.169.254/a",
+    "http://[::1]/a",
+    "http://198.18.1.192/a",
+    "http://localhost:8080/a",
+    "http://sub.localhost/a",
+    "http://printer.local/a",
+])
+def test_proxy_still_rejects_private_ip_literals_and_local_hostnames(monkeypatch, url):
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:11451")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:11451")
+    monkeypatch.setenv("NO_PROXY", "")
+
+    info = inspect_url(url)
+    assert info.private is True and info.via_proxy is False
+    result = web_fetch(url)
+    assert not result.ok and "SSRF" in result.output
+
+
+@pytest.mark.parametrize("sys_proxy", ["http://127.0.0.1:7890", None])
+def test_fake_ip_without_proxy_mentions_fake_ip_and_proxy(monkeypatch, sys_proxy):
+    import museai_acp.web as module
+
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setattr(module, "windows_system_proxy", lambda: sys_proxy)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.1.192", 443)),
+    ])
+
+    info = inspect_url("https://example.com/a")
+    assert info.private and info.fake_ip and not info.via_proxy
+    assert info.proxy_detected is (sys_proxy is not None)
+    result = web_fetch("https://example.com/a")
+    assert not result.ok
+    assert "fake-ip" in result.output.lower()
+    assert "proxy" in result.output.lower()
+    assert "198.18.0.0/15" in result.output
+
+
+def test_fake_ip_when_bypassed_by_no_proxy_mentions_fake_ip_and_proxy(monkeypatch):
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:11451")
+    monkeypatch.setenv("NO_PROXY", "example.com")
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.1.192", 80)),
+    ])
+
+    info = inspect_url("http://example.com/a")
+    assert info.private and info.fake_ip and info.proxy_detected and not info.via_proxy
+    result = web_fetch("http://example.com/a")
+    assert not result.ok
+    assert "fake-ip" in result.output.lower()
+    assert "NO_PROXY" in result.output

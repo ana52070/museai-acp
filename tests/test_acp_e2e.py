@@ -531,7 +531,12 @@ def agent_setup(tmp_path):
             return SimpleNamespace(outcome=SimpleNamespace(
                 outcome="selected", option_id="allow_always"))
 
-    config = Config(tmp_path / "cookies", tmp_path / "tokens", tmp_path / "config")
+    config = Config(
+        tmp_path / "cookies",
+        tmp_path / "tokens",
+        tmp_path / "config",
+        state_dir=tmp_path / "state",
+    )
     upstream = Upstream()
     agent = MuseAIAgent(config, upstream)
     client = Client()
@@ -828,6 +833,7 @@ async def test_auto_nudge_recovers_into_real_tool_execution(agent_setup, tmp_pat
             "先查看 note.txt：",
             _tool_tag("read_file", path="note.txt"),
             "已完成，内容已确认。",
+            "DONE",
         ],
     )
 
@@ -836,13 +842,15 @@ async def test_auto_nudge_recovers_into_real_tool_execution(agent_setup, tmp_pat
     )
 
     assert response.stop_reason == "end_turn"
-    assert len(upstream.sent) == 3
+    assert len(upstream.sent) == 4
     assert auto_nudge_message(1) in upstream.sent[1]
     assert "alpha-payload" in upstream.sent[2]
+    assert "[HARNESS CHECK]" in upstream.sent[3]
     assert session.tool_steps == 1
     assert session.tool_rounds == 1
     assert session.tool_executions == 1
     assert "已完成" in _agent_text(client)
+    assert "DONE" not in _agent_text(client)
 
 
 @pytest.mark.asyncio
@@ -857,6 +865,7 @@ async def test_auto_nudge_recovers_fragment_after_tool_result(agent_setup, tmp_p
             fragment,
             _tool_tag("read_file", path="profiles.yaml"),
             "当前配置是 fixture-profile。",
+            "DONE",
         ],
     )
 
@@ -867,19 +876,24 @@ async def test_auto_nudge_recovers_fragment_after_tool_result(agent_setup, tmp_p
     assert "profiles.yaml" in upstream.sent[1]
     assert "Auto-nudge attempt 1" in upstream.sent[2]
     assert "current: fixture-profile" in upstream.sent[3]
+    assert "[HARNESS CHECK]" in upstream.sent[4]
     assert session.tool_executions == 2
     assert "当前配置是 fixture-profile。" in _agent_text(client)
+    assert "DONE" not in _agent_text(client)
 
 
 @pytest.mark.asyncio
 async def test_auto_nudge_preserves_complete_short_answer_after_tool_result(agent_setup):
     agent, session, upstream, client = agent_setup
-    _install_scripted_upstream(upstream, [_tool_tag("list_files", path="."), "正常。"])
+    _install_scripted_upstream(upstream, [_tool_tag("list_files", path="."), "正常。", "DONE"])
 
     await agent.prompt(session.session_id, [{"type": "text", "text": "核对目录。"}])
 
-    assert len(upstream.sent) == 2
+    assert len(upstream.sent) == 3
+    assert "Auto-nudge" not in upstream.sent[2]
+    assert "[HARNESS CHECK]" in upstream.sent[2]
     assert "正常。" in _agent_text(client)
+    assert "DONE" not in _agent_text(client)
 
 
 @pytest.mark.asyncio
@@ -938,12 +952,17 @@ async def test_auto_nudge_skips_mock(agent_setup):
 )
 async def test_auto_nudge_ignores_non_intentional_replies(agent_setup, reply, expect_empty):
     agent, session, upstream, client = agent_setup
-    _install_scripted_upstream(upstream, [reply])
+    expects_probe = bool(reply.strip()) and "？" not in reply
+    _install_scripted_upstream(upstream, [reply, "DONE"] if expects_probe else [reply])
 
     await agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
 
-    assert len(upstream.sent) == 1
+    assert len(upstream.sent) == (2 if expects_probe else 1)
+    assert all("Auto-nudge" not in sent for sent in upstream.sent)
+    if expects_probe:
+        assert "[HARNESS CHECK]" in upstream.sent[1]
     text = _agent_text(client)
+    assert "DONE" not in text
     if expect_empty:
         assert "(muse.ai returned an empty reply)" in text
     assert "send 'continue' to retry" not in text
@@ -963,14 +982,16 @@ async def test_auto_nudge_resets_after_executed_tool(agent_setup, tmp_path):
             _tool_tag("read_file", path="a.txt"),
             "接下来继续:",
             "All done.",
+            "DONE",
         ],
     )
 
     await agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
 
-    assert len(upstream.sent) == 4
+    assert len(upstream.sent) == 5
     assert auto_nudge_message(1) in upstream.sent[1]
     assert auto_nudge_message(1) in upstream.sent[3]
+    assert "[HARNESS CHECK]" in upstream.sent[4]
     assert not any(auto_nudge_message(2) in s for s in upstream.sent)
 
 
@@ -1255,6 +1276,7 @@ async def test_auto_nudge_observed_early_stop_executes_real_tool(
             reply,
             _tool_tag("read_file", path="round2.txt"),
             "I checked the file. Done.",
+            "DONE",
         ],
     )
 
@@ -1264,13 +1286,15 @@ async def test_auto_nudge_observed_early_stop_executes_real_tool(
     )
 
     assert response.stop_reason == "end_turn"
-    assert len(upstream.sent) == 3
+    assert len(upstream.sent) == 4
     assert auto_nudge_message(1) in upstream.sent[1]
     assert "round-two-proof" in upstream.sent[2]
+    assert "[HARNESS CHECK]" in upstream.sent[3]
     assert session.tool_steps == 1
     assert session.tool_rounds == 1
     assert session.tool_executions == 1
-    assert "Done." in _agent_text(client)
+    assert "I checked the file. Done." in _agent_text(client)
+    assert "DONE" not in _agent_text(client)
     assert "send 'continue' to retry" not in _agent_text(client)
     assert "<muse_tool" not in _agent_text(client)
 
@@ -1291,16 +1315,19 @@ async def test_auto_nudge_observed_early_stop_executes_real_tool(
 )
 async def test_auto_nudge_round2_guards_do_not_send_retry(agent_setup, reply):
     agent, session, upstream, client = agent_setup
-    _install_scripted_upstream(upstream, [reply])
+    expects_probe = not reply.endswith("？")
+    _install_scripted_upstream(upstream, [reply, "DONE"] if expects_probe else [reply])
 
     await agent.prompt(
         session.session_id,
         [{"type": "text", "text": "Continue the task."}],
     )
 
-    assert len(upstream.sent) == 1
+    assert len(upstream.sent) == (2 if expects_probe else 1)
+    assert all("Auto-nudge" not in sent for sent in upstream.sent)
     assert session.tool_steps == 0
     assert session.tool_executions == 0
+    assert "DONE" not in _agent_text(client)
     assert "send 'continue' to retry" not in _agent_text(client)
 
 
@@ -1409,6 +1436,7 @@ async def test_per_round_call_cap_truncates_and_informs_model(agent_setup, tmp_p
                 _tool_tag("read_file", path="c.txt"),
             ]),
             "Done.",
+            "DONE",
         ],
     )
 
@@ -1468,7 +1496,7 @@ async def test_budget_wrapup_thresholds(agent_setup, tmp_path, max_rounds, max_s
     agent._config.max_tool_steps = max_steps
     _install_scripted_upstream(
         upstream,
-        [_tool_tag("read_file", path="a.txt"), "Done."],
+        [_tool_tag("read_file", path="a.txt"), "Done.", "DONE"],
     )
 
     await agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
@@ -1526,6 +1554,7 @@ async def test_search_files_runs_without_permission(agent_setup, tmp_path, appro
         [
             _tool_tag("search_files", pattern="needle_fn"),
             "Found it.",
+            "DONE",
         ],
     )
 
@@ -1614,6 +1643,7 @@ async def test_multi_hunk_edit_permission_preview_and_final_diff(agent_setup, tm
                 ],
             ),
             "Edited.",
+            "DONE",
         ],
     )
 
@@ -1658,6 +1688,7 @@ async def test_multi_hunk_edit_failure_is_atomic_through_acp(agent_setup, tmp_pa
                 ],
             ),
             "Failed.",
+            "DONE",
         ],
     )
 
@@ -2066,6 +2097,7 @@ async def test_loop_breaker_note_reaches_upstream(agent_setup):
         [
             _tool_tag("read_file", path="missing.txt") * 3,
             "Stopped retrying.",
+            "DONE",
         ],
     )
 
@@ -2080,7 +2112,7 @@ async def test_loop_breaker_tracks_failures_across_rounds_and_resets_next_turn(a
     missing = _tool_tag("read_file", path="missing.txt")
     _install_scripted_upstream(
         upstream,
-        [missing, missing, missing, "Done.", missing, "Done."],
+        [missing, missing, missing, "Done.", "DONE", missing, "Done.", "DONE"],
     )
 
     prompt = [{"type": "text", "text": "Read a file."}]
@@ -2090,7 +2122,7 @@ async def test_loop_breaker_tracks_failures_across_rounds_and_resets_next_turn(a
     assert "[HARNESS NOTICE]" not in upstream.sent[1]
     assert "[HARNESS NOTICE]" not in upstream.sent[2]
     assert "[HARNESS NOTICE]" in upstream.sent[3]
-    assert "[HARNESS NOTICE]" not in upstream.sent[5]
+    assert "[HARNESS NOTICE]" not in upstream.sent[6]
 
 
 @pytest.mark.asyncio
@@ -2159,6 +2191,44 @@ async def test_help_lists_local_tools(agent_setup):
     for tool in TOOL_NAMES:
         assert f"- `{tool}`:" in text
     assert "overwrite=true" in text
+
+
+@pytest.mark.asyncio
+async def test_slash_commands_are_consistently_english(agent_setup):
+    import re
+
+    from museai_acp.acp_server import SLASH_COMMANDS
+
+    agent, session, upstream, client = agent_setup
+    agent._store.enabled = True
+
+    async def fake_status():
+        return SimpleNamespace(authenticated=True, detail="ok", vm_id=None)
+
+    upstream.status = fake_status
+    for _name, description in SLASH_COMMANDS:
+        assert re.search(r"[\u4e00-\u9fff]", description) is None, description
+
+    for cmd in ("/status", "/shells", "/memory", "/memory reload", "/sessions", "/clear", "/help"):
+        before = len(client.updates)
+        await agent.prompt(session.session_id, [{"type": "text", "text": cmd}])
+        chunk_text = "".join(
+            u.content.text for u in client.updates[before:]
+            if hasattr(u, "content") and hasattr(u.content, "text")
+        )
+        assert re.search(r"[\u4e00-\u9fff]", chunk_text) is None, (cmd, chunk_text)
+        if cmd == "/status":
+            assert "- background shells: none" in chunk_text
+        elif cmd == "/shells":
+            assert "Background shells: none" in chunk_text
+        elif cmd == "/memory":
+            assert "Loaded project instructions:" in chunk_text
+        elif cmd == "/memory reload":
+            assert "Project instructions (reloaded; applied on next message):" in chunk_text
+        elif cmd == "/sessions":
+            assert "Recently saved sessions in this directory:" in chunk_text
+        elif cmd == "/clear":
+            assert "Context and plan cleared; switched to a fresh thread." in chunk_text
 
 # --------------------------------------------------------------------------- #
 # Round 3: cancellation lifecycle hardening
@@ -2578,7 +2648,7 @@ async def test_prompt_after_cancel_starts_with_fresh_turn_state(agent_setup, tmp
 
     async def send_turn2(tid, text, *, on_chunk, cancel):
         seen_cancels.append((cancel, cancel.is_set()))
-        reply = "Fresh turn done."
+        reply = "DONE" if "[HARNESS CHECK]" in text else "Fresh turn done."
         on_chunk(ReplyChunk(reply))
         return SendResult(reply, tid)
 
@@ -2988,13 +3058,15 @@ async def test_no_plan_complete_answer_after_read_ends_turn(agent_setup, tmp_pat
     (tmp_path / "note.txt").write_text("alpha-payload", encoding="utf-8")
     agent, session, upstream, client = agent_setup
     _install_scripted_upstream(upstream, [
-        _tool_tag("read_file", path="note.txt"), "文件内容是 alpha-payload。",
+        _tool_tag("read_file", path="note.txt"), "文件内容是 alpha-payload。", "DONE",
     ])
     response = await agent.prompt(session.session_id, [{"type": "text", "text": "读取文件并回答内容"}])
     assert response.stop_reason == "end_turn"
-    assert len(upstream.sent) == 2
+    assert len(upstream.sent) == 3
     assert "alpha-payload" in upstream.sent[1]
+    assert "[HARNESS CHECK]" in upstream.sent[2]
     assert "文件内容是 alpha-payload。" in _agent_text(client)
+    assert "DONE" not in _agent_text(client)
     assert "stopped without a complete answer" not in _agent_text(client)
     assert not session.plan and session.tool_executions == 1
 
@@ -3002,14 +3074,16 @@ async def test_no_plan_complete_answer_after_read_ends_turn(agent_setup, tmp_pat
 @pytest.mark.asyncio
 async def test_old_plan_does_not_continue_unrelated_plain_question(agent_setup):
     agent, session, upstream, client = agent_setup
-    _install_scripted_upstream(upstream, [_plan(), "请选择继续？", "二加二等于四。"])
+    _install_scripted_upstream(upstream, [_plan(), "请选择继续？", "二加二等于四。", "DONE"])
     await agent.prompt(session.session_id, [{"type": "text", "text": "开始任务"}])
     assert len(upstream.sent) == 2
     assert session.plan == [{"text": "验证修改", "status": "pending"}]
     response = await agent.prompt(session.session_id, [{"type": "text", "text": "二加二等于几"}])
     assert response.stop_reason == "end_turn"
-    assert len(upstream.sent) == 3 and session.tool_rounds == session.tool_executions == 0
+    assert len(upstream.sent) == 4 and session.tool_rounds == session.tool_executions == 0
+    assert "[HARNESS CHECK]" in upstream.sent[3]
     assert "二加二等于四。" in _agent_text(client)
+    assert "DONE" not in _agent_text(client)
     assert "stopped without a complete answer" not in _agent_text(client)
 
 
@@ -3019,14 +3093,330 @@ async def test_empty_update_plan_clears_plan_and_notifies_client(agent_setup):
 
     agent, session, upstream, client = agent_setup
     _install_scripted_upstream(upstream, [
-        _plan(), "请选择继续？", _tool_tag("update_plan", items=[]), "已清除旧计划。",
+        _plan(), "请选择继续？", _tool_tag("update_plan", items=[]), "已清除旧计划。", "DONE",
     ])
     await agent.prompt(session.session_id, [{"type": "text", "text": "开始任务"}])
     assert session.plan
     response = await agent.prompt(session.session_id, [{"type": "text", "text": "清除旧计划"}])
     updates = [u for u in client.updates if isinstance(u, acp.schema.AgentPlanUpdate)]
-    assert response.stop_reason == "end_turn" and len(upstream.sent) == 4
+    assert response.stop_reason == "end_turn" and len(upstream.sent) == 5
     assert not session.plan
     assert len(updates) == 2 and updates[0].entries and updates[1].entries == []
     assert "Plan updated; 0 item(s) remaining" in upstream.sent[3]
+    assert "[HARNESS CHECK]" in upstream.sent[4]
+    assert "DONE" not in _agent_text(client)
     assert "stopped without a complete answer" not in _agent_text(client)
+
+
+def test_session_new_meta_over_stdio_redacts_secrets_and_exposes_ref(tmp_path):
+    trace = tmp_path / "meta-trace.jsonl"
+    fixture = Path(__file__).parent / "fixtures" / "long_task_agent.py"
+    client = AcpClient(
+        [sys.executable, str(fixture)],
+        cwd=tmp_path,
+        env={
+            "LONG_TASK_TRACE": str(trace),
+            "LONG_TASK_REPLIES": json.dumps(["Ready?"]),
+            "MUSEAI_WARM_POOL_SIZE": "0",
+            "MUSEAI_LOG_LEVEL": "DEBUG",
+        },
+    )
+    try:
+        client.initialize()
+        response = client.request(
+            "session/new",
+            {
+                "cwd": str(tmp_path),
+                "mcpServers": [],
+                "_meta": {"sessionId": 214, "authToken": "top-secret-value"},
+            },
+        )
+        assert "error" not in response, response
+        sid = response["result"]["sessionId"]
+        assert client.prompt(sid, "hello")["result"]["stopReason"] == "end_turn"
+        sent = json.loads(trace.read_text(encoding="utf-8").splitlines()[0])
+        assert "- Client session reference: sessionId=214\n" in sent
+        assert "top-secret-value" not in sent
+    finally:
+        assert client.close() == 0
+
+    stderr = "\n".join(client.stderr_lines)
+    assert "session/new metadata:" in stderr
+    assert "top-secret-value" not in stderr
+    assert "***" in stderr
+
+
+@pytest.mark.parametrize(
+    ("verb", "counterexample"),
+    [
+        ("读", "读这本书很有收获。"),
+        ("读取", "读取配置需要 UTF-8 编码。"),
+        ("看看", "看看文档可以了解详情。"),
+        ("制定", "制定测试计划有助于减少回归。"),
+        ("编写", "编写单元测试可以提高可靠性。"),
+        ("写", "写配置需要注意格式规范。"),
+        ("实现", "实现这个功能并不复杂。"),
+        ("开始", "开始阶段耗时相对较长。"),
+        ("动手", "动手实践能加深理解。"),
+    ],
+)
+def test_auto_nudge_new_chinese_verbs_and_counterexamples(verb, counterexample):
+    from museai_acp.acp_server import _should_auto_nudge
+
+    assert _should_auto_nudge("先读规格和测试，制定计划再实现。") is True
+    assert _should_auto_nudge(f"先{verb}相关文件。") is True
+    assert _should_auto_nudge(f"我会{verb}相关文件。") is True
+    assert _should_auto_nudge(counterexample) is False
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("DONE", True),
+        ("done", True),
+        ("Done.", True),
+        ("DONE。", True),
+        ("`DONE`", True),
+        ("  `done.` \n", True),
+        ("DONE. extra", False),
+        ("I am done.", False),
+        ("not done", False),
+        ("", False),
+    ],
+)
+def test_completion_probe_done_parser_and_message(raw, expected):
+    from museai_acp.acp_server import _is_completion_probe_done
+    from museai_acp.prompts import completion_probe_message
+
+    assert _is_completion_probe_done(raw) is expected
+    prompt = completion_probe_message()
+    assert prompt.isascii()
+    assert prompt.startswith("[HARNESS CHECK]")
+    assert "<muse_tool>" in prompt and "DONE" in prompt
+
+
+@pytest.mark.asyncio
+async def test_send_upstream_buffer_output_mode(agent_setup):
+    from museai_acp.transport import Cancelled, ReplyChunk, SendResult
+
+    agent, session, upstream, client = agent_setup
+    session.applied_mode = session.mode
+    session.applied_approval = session.approval
+
+    async def stream_send(tid, text, *, on_chunk, cancel):
+        upstream.sent.append(text)
+        on_chunk(ReplyChunk("Buffered "))
+        on_chunk(ReplyChunk("DONE"))
+        return SendResult("Buffered DONE", tid)
+
+    upstream.send = stream_send
+    reply, calls, plain = await agent._send_upstream(
+        session, "probe", session.cancel,
+        parse_tools=True, buffer_output=True, record_history=False,
+    )
+    assert reply == "Buffered DONE"
+    assert calls == []
+    assert plain == "Buffered DONE"
+    assert client.updates == []
+    assert session.turn_visible == ""
+    assert session.history == []
+    assert session.thread_chars == len("probe") + len("Buffered DONE")
+
+    session.cancel.set()
+    with pytest.raises(Cancelled):
+        await agent._send_upstream(
+            session, "probe2", session.cancel,
+            parse_tools=True, buffer_output=True, record_history=False,
+        )
+
+
+@pytest.mark.asyncio
+async def test_completion_probe_boundary_conditions(agent_setup):
+    agent, session, upstream, client = agent_setup
+
+    long_reply = "说明内容" * 160
+    assert len("".join(long_reply.split())) > 600
+    _install_scripted_upstream(upstream, [long_reply])
+    await agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
+    assert len(upstream.sent) == 1
+
+    upstream.sent.clear()
+    agent._config.completion_probe_limit = 0
+    _install_scripted_upstream(upstream, ["短答复。"])
+    await agent.prompt(session.session_id, [{"type": "text", "text": "go2"}])
+    assert len(upstream.sent) == 1
+
+    upstream.sent.clear()
+    agent._config.completion_probe_limit = 2
+    upstream.name = "mock"
+    _install_scripted_upstream(upstream, ["短答复。"])
+    await agent.prompt(session.session_id, [{"type": "text", "text": "go3"}])
+    assert len(upstream.sent) == 1
+
+    upstream.sent.clear()
+    upstream.name = "stub"
+    session.history.clear()
+    session.transcript.clear()
+    before_chars = session.thread_chars
+    _install_scripted_upstream(upstream, ["结果是 42。", "DONE"])
+    await agent.prompt(session.session_id, [{"type": "text", "text": "问题"}])
+    assert len(upstream.sent) == 2
+    assert len(session.history) == 2
+    assert all("DONE" not in item["content"] for item in session.history)
+    assert all("DONE" not in item["text"] for item in session.transcript)
+    assert all("HARNESS CHECK" not in item["text"] for item in session.transcript)
+    assert "DONE" not in _agent_text(client)
+    assert session.thread_chars > before_chars + len(upstream.sent[0]) + len("结果是 42。")
+
+
+def test_completion_probe_e2e_short_intention_recovers_to_tool(tmp_path):
+    from museai_acp.acp_server import _should_auto_nudge
+
+    assert _should_auto_nudge("好的，明白，马上处理。") is False
+    (tmp_path / "spec.txt").write_text("spec-payload\n", encoding="utf-8")
+    trace = tmp_path / "probe-tool-trace.jsonl"
+    fixture = Path(__file__).parent / "fixtures" / "long_task_agent.py"
+    replies = [
+        "好的，明白，马上处理。",
+        "马上读取。" + _tool_tag("read_file", path="spec.txt"),
+        "规格已确认。",
+        "DONE",
+    ]
+    client = AcpClient(
+        [sys.executable, str(fixture)],
+        cwd=tmp_path,
+        env={
+            "LONG_TASK_TRACE": str(trace),
+            "LONG_TASK_REPLIES": json.dumps(replies),
+            "MUSEAI_WARM_POOL_SIZE": "0",
+            "MUSEAI_APPROVAL_MODE": "auto",
+        },
+    )
+    try:
+        client.initialize()
+        sid = client.new_session(str(tmp_path))["result"]["sessionId"]
+        resp = client.prompt(sid, "请按照 spec.txt 实现")
+        assert resp["result"]["stopReason"] == "end_turn"
+        notices = client.drain_notifications(timeout=0.3)
+        text = collect_text(notices)
+        assert "好的，明白，马上处理。" in text
+        assert "马上读取。" in text
+        assert "规格已确认。" in text
+        assert "DONE" not in text
+        assert "<muse_tool" not in text
+        sent = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+        assert len(sent) == 4
+        assert "[HARNESS CHECK]" in sent[1]
+        assert "spec-payload" in sent[2]
+        assert "[HARNESS CHECK]" in sent[3]
+    finally:
+        assert client.close() == 0
+
+    stored = json.loads((tmp_path / "state" / f"{sid}.json").read_text(encoding="utf-8"))
+    assert all("DONE" not in entry["text"] for entry in stored["transcript"])
+    assert all("[HARNESS CHECK]" not in entry["text"] for entry in stored["transcript"])
+
+
+def test_completion_probe_e2e_plain_qa_ends_cleanly_on_done(tmp_path):
+    trace = tmp_path / "probe-qa-trace.jsonl"
+    fixture = Path(__file__).parent / "fixtures" / "long_task_agent.py"
+    client = AcpClient(
+        [sys.executable, str(fixture)],
+        cwd=tmp_path,
+        env={
+            "LONG_TASK_TRACE": str(trace),
+            "LONG_TASK_REPLIES": json.dumps(["二加二等于四。", "`Done`."]),
+            "MUSEAI_WARM_POOL_SIZE": "0",
+        },
+    )
+    try:
+        client.initialize()
+        sid = client.new_session(str(tmp_path))["result"]["sessionId"]
+        resp = client.prompt(sid, "二加二等于几？")
+        assert resp["result"]["stopReason"] == "end_turn"
+        text = collect_text(client.drain_notifications(timeout=0.3))
+        assert "二加二等于四。" in text
+        assert "Done" not in text and "DONE" not in text
+        sent = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+        assert len(sent) == 2
+        assert "[HARNESS CHECK]" in sent[1]
+    finally:
+        assert client.close() == 0
+
+    stored = json.loads((tmp_path / "state" / f"{sid}.json").read_text(encoding="utf-8"))
+    assert all("Done" not in entry["text"] and "DONE" not in entry["text"] for entry in stored["transcript"])
+    assert all("[HARNESS CHECK]" not in entry["text"] for entry in stored["transcript"])
+
+
+def test_completion_probe_e2e_enforces_limit(tmp_path):
+    trace = tmp_path / "probe-limit-trace.jsonl"
+    fixture = Path(__file__).parent / "fixtures" / "long_task_agent.py"
+    client = AcpClient(
+        [sys.executable, str(fixture)],
+        cwd=tmp_path,
+        env={
+            "LONG_TASK_TRACE": str(trace),
+            "LONG_TASK_REPLIES": json.dumps(["第一段说明。", "第二段补充。", "第三段补充。"]),
+            "MUSEAI_WARM_POOL_SIZE": "0",
+        },
+    )
+    try:
+        client.initialize()
+        sid = client.new_session(str(tmp_path))["result"]["sessionId"]
+        resp = client.prompt(sid, "说明一下")
+        assert resp["result"]["stopReason"] == "end_turn"
+        text = collect_text(client.drain_notifications(timeout=0.3))
+        assert "第一段说明。" in text and "第二段补充。" in text and "第三段补充。" in text
+        assert "stopped without a complete answer" not in text
+        sent = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+        assert len(sent) == 3
+        assert "[HARNESS CHECK]" in sent[1] and "[HARNESS CHECK]" in sent[2]
+    finally:
+        assert client.close() == 0
+
+
+def test_completion_probe_e2e_cancel_during_probe(tmp_path):
+    import time
+
+    trace = tmp_path / "probe-cancel-trace.jsonl"
+    fixture = Path(__file__).parent / "fixtures" / "long_task_agent.py"
+    client = AcpClient(
+        [sys.executable, str(fixture)],
+        cwd=tmp_path,
+        env={
+            "LONG_TASK_TRACE": str(trace),
+            "LONG_TASK_REPLIES": json.dumps(["好的，明白。", "WAIT_FOR_CANCEL"]),
+            "MUSEAI_WARM_POOL_SIZE": "0",
+        },
+    )
+    response = []
+    errors = []
+
+    def run_prompt():
+        try:
+            response.append(client.prompt(sid, "开始处理"))
+        except Exception as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=run_prompt, daemon=True)
+    try:
+        client.initialize()
+        sid = client.new_session(str(tmp_path))["result"]["sessionId"]
+        worker.start()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if trace.exists() and len(trace.read_text(encoding="utf-8").splitlines()) == 2:
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail("未进入完成确认探针等待状态")
+        client.notify("session/cancel", {"sessionId": sid})
+        worker.join(5)
+        assert not worker.is_alive() and not errors
+        assert response[0]["result"]["stopReason"] == "cancelled"
+        text = collect_text(client.drain_notifications(timeout=0.3))
+        assert text == "好的，明白。"
+    finally:
+        client.close()
+        if worker.ident:
+            worker.join(5)

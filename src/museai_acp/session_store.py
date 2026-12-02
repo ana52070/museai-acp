@@ -18,6 +18,9 @@ log = logging.getLogger(__name__)
 
 
 def default_state_dir() -> Path:
+    override = (os.environ.get("MUSEAI_STATE_DIR") or "").strip()
+    if override:
+        return Path(override).expanduser()
     if os.name == "nt":
         return Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local")) / "museai-acp/sessions"
     return Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "museai-acp/sessions"
