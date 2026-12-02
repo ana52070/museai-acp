@@ -103,7 +103,7 @@ installation to prevent races.
 If you would rather use Python (or want to run from source), that path still works:
 
 ```bash
-uv tool install git+https://github.com/ana52070/museai-acp@v0.1.7
+uv tool install git+https://github.com/ana52070/museai-acp@v0.2.0
 ```
 
 Requires **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/). Either way,
@@ -116,7 +116,7 @@ The npm installer honours `npm_config_https_proxy` / `HTTPS_PROXY`, and
 `MUSEAI_ACP_RELEASE_BASE` lets you point it at a mirror instead of GitHub:
 
 ```bash
-MUSEAI_ACP_RELEASE_BASE=https://my-mirror.example/museai-acp/v0.1.7 npm install -g museai-acp
+MUSEAI_ACP_RELEASE_BASE=https://my-mirror.example/museai-acp/v0.2.0 npm install -g museai-acp
 ```
 
 The download resumes across dropped connections: a 40 MB body over an unreliable link is fetched in
@@ -232,10 +232,10 @@ The `--npx` form, now that the package is on npm:
 {
   "id": "museai-acp",
   "name": "museai-acp (muse.ai)",
-  "version": "0.1.7",
+  "version": "0.2.0",
   "distribution": {
     "npx": {
-      "package": "museai-acp@0.1.7",
+      "package": "museai-acp@0.2.0",
       "args": [],
       "env": {}
     }
@@ -243,7 +243,7 @@ The `--npx` form, now that the package is on npm:
 }
 ```
 
-It needs no Python and no checkout: Codeg runs `npm install -g museai-acp@0.1.7` itself, then uses
+It needs no Python and no checkout: Codeg runs `npm install -g museai-acp@0.2.0` itself, then uses
 the resulting launcher. The version is pinned inside `package` on purpose — a later breaking release
 cannot silently change what an existing config runs; bump it yourself to upgrade.
 

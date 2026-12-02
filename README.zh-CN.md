@@ -164,7 +164,7 @@ Windows ARM64（`windows-aarch64`）与 Linux ARM64（`linux-aarch64`）目前�
 想用 Python 那套（或从源码跑）也仍然可以：
 
 ```bash
-uv tool install git+https://github.com/ana52070/museai-acp@v0.1.7
+uv tool install git+https://github.com/ana52070/museai-acp@v0.2.0
 ```
 
 需要 **Python 3.11+** 与 [`uv`](https://docs.astral.sh/uv/)。两种方式下
@@ -191,7 +191,7 @@ npm 安装脚本遵守 `npm_config_https_proxy` / `HTTPS_PROXY`；`MUSEAI_ACP_RE
 镜像而不是 GitHub：
 
 ```bash
-MUSEAI_ACP_RELEASE_BASE=https://my-mirror.example/museai-acp/v0.1.7 npm install -g museai-acp
+MUSEAI_ACP_RELEASE_BASE=https://my-mirror.example/museai-acp/v0.2.0 npm install -g museai-acp
 ```
 
 下载支持断点续传：40 MB 的包在不稳定网络上会用 `Range` 请求重试接着下，而不是每次从零开始；解包前
@@ -303,10 +303,10 @@ museai-acp print-codeg-config --mock    # 无账号版本（两种形式都可�
 {
   "id": "museai-acp",
   "name": "museai-acp (muse.ai)",
-  "version": "0.1.7",
+  "version": "0.2.0",
   "distribution": {
     "npx": {
-      "package": "museai-acp@0.1.7",
+      "package": "museai-acp@0.2.0",
       "args": [],
       "env": {}
     }
@@ -314,7 +314,7 @@ museai-acp print-codeg-config --mock    # 无账号版本（两种形式都可�
 }
 ```
 
-这种形式不需要 Python，也不需要仓库：Codeg 会自己执行 `npm install -g museai-acp@0.1.7`，然后用装好的
+这种形式不需要 Python，也不需要仓库：Codeg 会自己执行 `npm install -g museai-acp@0.2.0`，然后用装好的
 启动器。版本号是刻意钉在 `package` 里的 —— 以后若发了不兼容版本，不会悄悄改变已有配置实际运行的东西；
 要升级请自己改这个版本号。
 
@@ -325,7 +325,7 @@ museai-acp print-codeg-config --mock    # 无账号版本（两种形式都可�
   "id": "museai-acp",
   "name": "museai-acp (muse.ai)",
   "description": "ACP adapter for Meta muse.ai personal agents. …",
-  "version": "0.1.7",
+  "version": "0.2.0",
   "distribution": {
     "uvx": {
       "package": "/path/to/your/museai-acp",
