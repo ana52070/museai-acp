@@ -24,7 +24,7 @@ Two modes, switched at any time from the client:
 
 | Mode | What runs | Local tools | muse.ai cloud abilities |
 | :--- | :--- | :--- | :--- |
-| **`local_coding`** (default) | You talk to the muse.ai agent, but all file and shell work happens **on your machine** through five sandboxed tools | ✅ `list_files`, `read_file`, `search_files`, `edit_file`, `run_shell` | ❌ explicitly forbidden by prompt |
+| **`local_coding`** (default) | You talk to the muse.ai agent, but all file and shell work happens **on your machine** 通过 10 个本地适配工具 | ✅ `list_files`, `read_file`, `search_files`, `glob_files`, `write_file`, `edit_file`, `run_shell`, `shell_output`, `kill_shell`, `web_fetch` | ❌ explicitly forbidden by prompt |
 | **`cloud_muse`** | Pure pass-through: the native container-free cloud agent does the work | ❌ | ✅ browsing, Muse Mail, Goals/Tasks, image generation — all four verified live, see below |
 
 Three approval policies:
@@ -43,7 +43,18 @@ Three approval policies:
 | `read_file` | Reads numbered text lines; defaults to lines 1–400 with a 128 KiB byte cap. |
 | `search_files` | Searches text or regex inside the workspace, with `path`, `glob`, and case-sensitivity options; returns up to 50 matches by default. |
 | `edit_file` | Applies exact text replacements and supports an `edits` array for atomic multi-hunk edits in one file; whole-file replacement requires an explicit `overwrite=true`. |
-| `run_shell` | Runs commands inside the workspace (default timeout 120 s) and streams output snapshots to the tool card while running. |
+| `run_shell` | 在工作区运行命令；前台默认超时 120 秒并推送快照，`background=true` 立即返回 `shell_id`。 |
+| `glob_files` | `pattern` 支持 `**`，跳过噪声目录，按修改时间倒序返回；默认最多 200 条，超限显示总数。 |
+| `write_file` | 创建或整体覆盖文件；覆盖前必须在本会话通过 `read_file` 读取，审批与 `edit_file` 一致并展示 diff。 |
+| `shell_output` | 按 `shell_id` 增量读取合并输出、状态及退出码，`wait_sec` 可等待 0–60 秒。 |
+| `kill_shell` | 结束当前会话启动的指定后台进程树，自动放行。 |
+| `web_fetch` | 抓取 HTTP(S) 网页并提取可读文本；30 秒超时、5 MiB 下载上限，默认返回 20000 字符。 |
+
+后台 shell 每会话最多同时运行 8 个，每个输出缓冲最多 1 MiB，超限丢弃最旧内容并提示；关闭、替换或退出会话时结束全部进程树。`/status` 显示运行中的 shell，`/shells` 显示全部 shell 的命令、状态、运行时长和退出码。长服务、监听和长构建使用 `background=true`，再用 `shell_output` 检查。
+
+`web_fetch` 在 `ask` 模式逐次询问，可按主机选择“始终允许”（仅本会话）；`read_only` 拒绝，`auto` 自动允许公网地址。私有、回环及链路本地地址必须在 `ask` 中批准，`auto` 拒绝，防止 SSRF 访问内网。重定向逐跳校验，不继承其他私有主机的授权。环境代理保持生效，兼容 `NO_PROXY` 中的 `[::1]`。
+
+网络暂时故障最多重试 3 次，退避 1、3、8 秒并显示提示，取消可立即打断退避。消息已发送后发生轮询断线时，重连继续读取原回复，避免重复发送。认证失败直接报告。恢复持久化会话时，若原审批为 `auto` 而配置默认不是 `auto`，重置为默认策略并提示，可在客户端审批设置重新启用。
 
 一次用户请求默认最多执行 200 批工具调用、累计处理 600 个执行工具调用；每批最多处理前 12 个调用。`update_plan` 和 `task_done` 不占累计调用预算，也不需要审批。超出单批上限的调用留待后续批次；接近硬上限时提醒模型完成验证并整理结果。每 20 批发送检查点，要求先更新计划再继续；每 8 批重新注入精简工具协议，提醒中包含本会话 MCP 工具名。
 
@@ -452,7 +463,8 @@ only thing that actually reaches the WebSocket.
 | `/clear-pool` | Delete warm threads and rebuild the pool. |
 | `/compact` | 立即压缩并轮换线程，显示压缩前字符数与摘要长度。 |
 | `/clear` | 清空上下文、计划及本地记录，切换新线程。 |
-| `/help` | Lists slash commands and the five local tools. |
+| `/shells` | 列出本会话所有后台 shell 的命令、状态和运行时长。 |
+| `/help` | Lists slash commands and all local tools. |
 
 ---
 
@@ -510,7 +522,7 @@ src/museai_acp/
   transport.py     thin adapter over muse-cli's Noise gateway
   thread_pool.py   warm thread pool + guaranteed cleanup
   parser.py        streaming <muse_tool> parser
-  tools.py         the five tools + unified diff
+  tools.py         10 local tools + unified diff
   security.py      path sandbox, command whitelist, policy decisions
   prompts.py       local_coding / cloud_muse system prompts
   mock_gateway.py  offline upstream for tests and UI work

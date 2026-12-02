@@ -23,6 +23,7 @@ classifiers = [
 ]
 dependencies = [
   "agent-client-protocol>=1.1.0",
+  "httpx>=0.27,<1",
   "mcp>=1.26,<2",
   "muse-cli>=0.3.16",
 ]

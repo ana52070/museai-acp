@@ -12,7 +12,9 @@ event loop.
 
 Error discipline (a single personal account is at stake):
   * expired cookie / rejected token -> :class:`AuthRequired`, stop immediately;
-  * transient network hiccup -> exactly one backoff retry, never a loop;
+  * transient network hiccup -> turn layer retries at most three times (1/3/8s);
+  * failed dispatch -> safe to resend; accepted dispatch -> resume history polling
+    with the original baseline and streamed prefix, never dispatch it again;
   * everything else -> :class:`UpstreamError` with the upstream message.
 """
 
@@ -91,6 +93,17 @@ class SendResult:
 
 
 @dataclass(slots=True)
+class _PendingSend:
+    """跨重试保存同一条已发送消息的轮询位置与流式前缀。"""
+
+    text: str
+    baseline: int
+    emitted_text: str = ""
+    last_text: str = ""
+    saw_any: bool = False
+
+
+@dataclass(slots=True)
 class TransportStatus:
     """Snapshot for `/status` and `--selftest`."""
 
@@ -158,6 +171,7 @@ class MuseCliTransport:
         self._last_request_at = 0.0
         self._closed = False
         self._muse_cli: Any = None
+        self._pending_sends: dict[str, _PendingSend] = {}
 
     # -- imports ------------------------------------------------------------
 
@@ -321,6 +335,7 @@ class MuseCliTransport:
                 await asyncio.sleep(delay)
             try:
                 await self._rpc(lambda gateway: self._close_thread_blocking(gateway, thread_id))
+                self._pending_sends.pop(thread_id, None)
                 return True
             except Exception as exc:  # noqa: BLE001 - cleanup must never raise
                 if _is_busy(exc) and attempt < len(delays):
@@ -344,13 +359,38 @@ class MuseCliTransport:
     async def send(self, thread_id: str, text: str,
                    on_chunk: Callable[[ReplyChunk], None] | None = None,
                    cancel: asyncio.Event | None = None) -> SendResult:
-        baseline = await self._rpc(
-            lambda gateway: self._baseline_blocking(gateway, thread_id), throttle=False,
-        )
-        await self._rpc(lambda gateway: self._dispatch_blocking(gateway, thread_id, text))
-        return await self._poll_reply(
-            self._gateway, thread_id, baseline, on_chunk=on_chunk, cancel=cancel,
-        )
+        if cancel is not None and cancel.is_set():
+            self._pending_sends.pop(thread_id, None)
+            raise Cancelled()
+        pending = self._pending_sends.get(thread_id)
+        if pending is not None and pending.text != text:
+            # 新用户消息不继承上一次已经耗尽重试的回复流。
+            self._pending_sends.pop(thread_id, None)
+            pending = None
+        try:
+            if pending is None:
+                baseline = await self._rpc(
+                    lambda gateway: self._baseline_blocking(gateway, thread_id),
+                    throttle=False, allow_reconnect=False,
+                )
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled()
+                await self._rpc(
+                    lambda gateway: self._dispatch_blocking(gateway, thread_id, text),
+                    allow_reconnect=False,
+                )
+                pending = _PendingSend(text=text, baseline=baseline)
+                self._pending_sends[thread_id] = pending
+            result = await self._poll_reply(
+                self._gateway, thread_id, pending.baseline, on_chunk=on_chunk,
+                cancel=cancel, pending=pending,
+            )
+        except (Cancelled, asyncio.CancelledError, AuthRequired):
+            self._pending_sends.pop(thread_id, None)
+            raise
+        else:
+            self._pending_sends.pop(thread_id, None)
+            return result
 
     def _baseline_blocking(self, gateway: Any, thread_id: str) -> int:
         """Highest seq before we send, so we only look at the new reply."""
@@ -387,13 +427,15 @@ class MuseCliTransport:
 
     async def _poll_reply(self, gateway: Any, thread_id: str, baseline: int, *,
                           on_chunk: Callable[[ReplyChunk], None] | None,
-                          cancel: asyncio.Event | None) -> SendResult:
+                          cancel: asyncio.Event | None,
+                          pending: _PendingSend | None = None) -> SendResult:
         del gateway  # 每次 RPC 使用当前网关，允许轮询中重连。
         deadline = time.monotonic() + self._config.reply_poll_timeout_sec
         first_deadline = time.monotonic() + self._config.first_token_timeout_sec
-        emitted_text = ""
-        last_text = ""
-        saw_any = False
+        pending = pending or _PendingSend(text="", baseline=baseline)
+        emitted_text = pending.emitted_text
+        last_text = pending.last_text
+        saw_any = pending.saw_any
 
         while time.monotonic() < deadline:
             if cancel is not None and cancel.is_set():
@@ -401,17 +443,21 @@ class MuseCliTransport:
 
             events = await self._rpc(
                 lambda current: self._history_blocking(current, thread_id), throttle=False,
+                allow_reconnect=False,
             )
             final_text, draft_text = _pick_reply(events, baseline)
 
             if draft_text and final_text is None:
                 saw_any = True
                 last_text = draft_text
+                pending.saw_any = True
+                pending.last_text = draft_text
                 if draft_text.startswith(emitted_text):
                     delta = draft_text[len(emitted_text):]
                     if delta and on_chunk is not None:
                         on_chunk(ReplyChunk(delta, final=False))
                         emitted_text = draft_text
+                        pending.emitted_text = draft_text
                 else:
                     log.debug("session %s draft prefix rewritten; skipping delta chunk", thread_id)
 
@@ -436,7 +482,16 @@ class MuseCliTransport:
                     retryable=True,
                 )
 
-            await asyncio.sleep(self._config.reply_poll_interval_sec or _POLL_SECONDS)
+            interval = self._config.reply_poll_interval_sec or _POLL_SECONDS
+            if cancel is None:
+                await asyncio.sleep(interval)
+            else:
+                try:
+                    await asyncio.wait_for(cancel.wait(), timeout=interval)
+                except TimeoutError:
+                    pass
+                else:
+                    raise Cancelled("prompt cancelled while waiting for the muse.ai reply")
 
         if last_text:
             return SendResult(text=last_text, thread_id=thread_id, partial=True)
@@ -514,6 +569,7 @@ class MuseCliTransport:
             if self._closed:
                 return
             self._closed = True
+            self._pending_sends.clear()
             await self._drop_gateway()
 
 
@@ -645,6 +701,9 @@ def _translate_exception(exc: BaseException) -> UpstreamError:
 
     if isinstance(exc, TimeoutError):
         return UpstreamError(f"muse.ai request timed out: {exc}", retryable=True)
+
+    if _is_disconnected(exc):
+        return UpstreamError(f"muse.ai connection interrupted: {exc}", retryable=True)
 
     return UpstreamError(f"{type(exc).__name__}: {exc}")
 

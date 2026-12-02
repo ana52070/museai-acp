@@ -284,10 +284,10 @@ def should_auto_approve(tool: str, *, mode: ApprovalMode, command: str | None = 
         return True
     if mode is ApprovalMode.READ_ONLY:
         # Read-only mode permits inspection tools only, never writes or shells.
-        return tool in {"list_files", "read_file", "search_files"}
+        return tool in {"list_files", "read_file", "search_files", "glob_files", "shell_output", "kill_shell"}
     # ASK mode: inspection is safe; writes and shells need explicit approval,
     # except whitelisted read-only shell commands.
-    if tool in {"list_files", "read_file", "search_files"}:
+    if tool in {"list_files", "read_file", "search_files", "glob_files", "shell_output", "kill_shell"}:
         return True
     if tool == "run_shell" and command:
         return classify_command(command, cwd=cwd, allow_outside=allow_outside).allowed
@@ -298,7 +298,7 @@ def describe_denial(tool: str, *, mode: ApprovalMode, command: str | None = None
                     cwd: str | Path | None = None, allow_outside: bool = False) -> str:
     """Human-readable reason a tool was refused outright."""
     if mode is ApprovalMode.READ_ONLY:
-        if tool == "edit_file":
+        if tool in {"edit_file", "write_file"}:
             return "approval mode is read_only: file writes are disabled for this session"
         if tool == "run_shell":
             return "approval mode is read_only: shell execution is disabled for this session"

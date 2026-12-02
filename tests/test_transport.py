@@ -257,3 +257,137 @@ async def test_reconnect_can_be_disabled(transport):
         await transport._rpc(operation, allow_reconnect=False)
     assert len(calls) == 1
     assert transport._gateway is None
+
+async def test_send_dispatch_failure_can_be_retried(transport, monkeypatch):
+    dispatched = []
+    monkeypatch.setattr(transport, "_baseline_blocking", lambda *args: 0)
+
+    def dispatch(*args):
+        dispatched.append(True)
+        if len(dispatched) == 1:
+            raise UpstreamError("not sent", retryable=True)
+
+    monkeypatch.setattr(transport, "_dispatch_blocking", dispatch)
+    monkeypatch.setattr(transport, "_history_blocking", lambda *args: event("done", final=True))
+    with pytest.raises(UpstreamError):
+        await transport.send("thread", "hello")
+    assert (await transport.send("thread", "hello")).text == "done"
+    assert len(dispatched) == 2
+
+
+async def test_send_resumes_poll_without_redispatch_or_duplicate_chunks(transport, monkeypatch):
+    dispatched = []
+    baselines = []
+    responses = iter([event("hello"), UpstreamError("offline", retryable=True),
+                      event("hello world", final=True)])
+
+    def baseline(*args):
+        baselines.append(True)
+        return 0
+
+    def history(*args):
+        response = next(responses)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    monkeypatch.setattr(transport, "_baseline_blocking", baseline)
+    monkeypatch.setattr(transport, "_dispatch_blocking", lambda *args: dispatched.append(True))
+    monkeypatch.setattr(transport, "_history_blocking", history)
+    chunks = []
+    with pytest.raises(UpstreamError):
+        await transport.send("thread", "hello", on_chunk=chunks.append)
+    assert (await transport.send("thread", "hello", on_chunk=chunks.append)).text == "hello world"
+    assert len(dispatched) == len(baselines) == 1
+    assert [chunk.text for chunk in chunks] == ["hello", " world"]
+
+
+async def test_send_poll_connection_error_is_retryable(transport, monkeypatch):
+    monkeypatch.setattr(transport, "_baseline_blocking", lambda *args: 0)
+    monkeypatch.setattr(transport, "_dispatch_blocking", lambda *args: None)
+    monkeypatch.setattr(transport, "_history_blocking", lambda *args: (_ for _ in ()).throw(
+        ConnectionError("closed")))
+    with pytest.raises(UpstreamError) as caught:
+        await transport.send("thread", "hello")
+    assert caught.value.retryable
+
+
+async def test_cancelled_send_drops_pending_poll(transport, monkeypatch):
+    from museai_acp.transport import Cancelled
+
+    dispatched = []
+    monkeypatch.setattr(transport, "_baseline_blocking", lambda *args: 0)
+    monkeypatch.setattr(transport, "_dispatch_blocking", lambda *args: dispatched.append(True))
+    monkeypatch.setattr(transport, "_history_blocking", lambda *args: [])
+    cancel = asyncio.Event()
+    transport._config.reply_poll_interval_sec = 10
+    task = asyncio.create_task(transport.send("thread", "hello", cancel=cancel))
+    while not dispatched:
+        await asyncio.sleep(0.001)
+    await asyncio.sleep(0.02)
+    cancel.set()
+    with pytest.raises(Cancelled):
+        await asyncio.wait_for(task, 0.2)
+    assert "thread" not in transport._pending_sends
+
+
+async def test_send_auth_does_not_dispatch_again(transport, monkeypatch):
+    dispatched = []
+    monkeypatch.setattr(transport, "_baseline_blocking", lambda *args: 0)
+    monkeypatch.setattr(transport, "_dispatch_blocking", lambda *args: dispatched.append(True))
+    monkeypatch.setattr(transport, "_history_blocking", lambda *args: (_ for _ in ()).throw(
+        AuthRequired("expired")))
+    with pytest.raises(AuthRequired):
+        await transport.send("thread", "hello")
+    assert len(dispatched) == 1
+
+
+async def test_real_disconnect_reconnects_and_retains_original_baseline(transport, monkeypatch):
+    dispatched = []
+    baseline_calls = []
+    connections = []
+    old = transport._gateway
+    new = SimpleNamespace(close=lambda: None)
+
+    async def connect():
+        if transport._gateway is None:
+            connections.append(True)
+            transport._gateway = new
+        return transport._gateway
+
+    def baseline(*args):
+        baseline_calls.append(True)
+        return 10
+
+    def history(gateway, thread_id):
+        if gateway is old:
+            raise ConnectionError("socket closed")
+        return [
+            {"seq": 10, "event_name": "message.assistant", "payload": {
+                "display_text": "stale reply", "status": "done"}},
+            {"seq": 11, "event_name": "message.assistant", "payload": {
+                "display_text": "new reply", "status": "done"}},
+        ]
+
+    monkeypatch.setattr(transport, "_connect", connect)
+    monkeypatch.setattr(transport, "_baseline_blocking", baseline)
+    monkeypatch.setattr(transport, "_dispatch_blocking", lambda *args: dispatched.append(True))
+    monkeypatch.setattr(transport, "_history_blocking", history)
+    with pytest.raises(UpstreamError) as caught:
+        await transport.send("thread", "hello")
+    assert caught.value.retryable
+    assert (await transport.send("thread", "hello")).text == "new reply"
+    assert len(dispatched) == len(baseline_calls) == len(connections) == 1
+    assert not transport._pending_sends
+
+
+async def test_deleted_thread_releases_pending_reply(transport, monkeypatch):
+    monkeypatch.setattr(transport, "_baseline_blocking", lambda *args: 0)
+    monkeypatch.setattr(transport, "_dispatch_blocking", lambda *args: None)
+    monkeypatch.setattr(transport, "_history_blocking", lambda *args: (_ for _ in ()).throw(
+        UpstreamError("offline", retryable=True)))
+    with pytest.raises(UpstreamError):
+        await transport.send("thread", "hello")
+    assert "thread" in transport._pending_sends
+    assert await transport.close_thread("thread")
+    assert "thread" not in transport._pending_sends

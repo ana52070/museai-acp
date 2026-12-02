@@ -1,14 +1,8 @@
-"""The local atomic tools, their result types, and diff generation.
+"""本地工具分发、文件读写、diff 生成及有界 shell 输出。
 
-Scope is deliberately narrow: enough to configure an environment and do light
-coding, and nothing that can exfiltrate data or reach the network on its own.
-
-Tools:
-    list_files(path, max_depth)
-    read_file(path, start_line, end_line)
-    search_files(pattern, path, glob, regex, case_sensitive, max_results)
-    edit_file(path, old_text, new_text, create_if_missing)
-    run_shell(command, timeout_sec)
+文件发现支持 list_files、glob_files 和 search_files；write_file 覆盖前
+检查会话读取记录。后台 shell 由会话管理器持有，网络抓取交给 web 模块。
+审批由 ACP 编排层执行，独立分发仍强制路径沙箱和写入前读取约束。
 """
 
 from __future__ import annotations
@@ -17,6 +11,7 @@ import codecs
 import contextlib
 import difflib
 import fnmatch
+import functools
 import os
 import re
 import subprocess
@@ -25,6 +20,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .config import Config
 from .security import (
@@ -33,6 +29,9 @@ from .security import (
     classify_command,
     resolve_in_workspace,
 )
+
+if TYPE_CHECKING:
+    from .background import BackgroundManager
 
 # --------------------------------------------------------------------------- #
 # result types
@@ -152,6 +151,75 @@ def list_files(cwd: str, path: str = ".", max_depth: int = 3, *,
 # --------------------------------------------------------------------------- #
 # 2. read_file
 # --------------------------------------------------------------------------- #
+
+
+def glob_files(cwd: str, pattern: str, path: str = ".", max_results: int = 200, *,
+               config: Config | None = None) -> ToolResult:
+    """按修改时间倒序列出工作区内的 glob 匹配文件。"""
+    del config  # 文件发现始终保持工作区沙箱。
+    try:
+        if (not pattern or pattern.startswith(("/", "\\")) or Path(pattern).is_absolute()
+                or re.match(r"^[A-Za-z]:", pattern)):
+            return ToolResult(False, "pattern must be a non-empty relative glob")
+        if ".." in re.split(r"[\\/]", pattern):
+            return ToolResult(False, "glob pattern escapes workspace")
+        root = resolve_in_workspace(cwd, path)
+        if not root.is_dir():
+            return ToolResult(False, f"path is not a directory: {path}")
+        limit = max(1, min(int(max_results), 2000))
+        segments = [seg for seg in pattern.replace("\\", "/").split("/") if seg and seg != "."]
+        if not segments:
+            return ToolResult(False, "pattern must be a non-empty relative glob")
+        normalized_pattern = "/".join(segments)
+        workspace_root = Path(os.path.realpath(str(cwd)))
+        matches = []
+        for directory, dirs, filenames in os.walk(root, followlinks=False):
+            safe_dirs = []
+            for name in dirs:
+                if name in IGNORED_DIRS:
+                    continue
+                try:
+                    resolve_in_workspace(cwd, Path(directory) / name)
+                except SandboxError:
+                    continue
+                safe_dirs.append(name)
+            dirs[:] = safe_dirs
+            for name in filenames:
+                entry = Path(directory) / name
+                relative = entry.relative_to(root).as_posix()
+                # fnmatch 的 * 会跨目录，按段匹配以保持标准 glob 语义。
+                if not _glob_match(relative, normalized_pattern):
+                    continue
+                try:
+                    resolve_in_workspace(cwd, entry)
+                    if entry.is_file():
+                        matches.append((entry.stat().st_mtime_ns,
+                                        entry.relative_to(workspace_root).as_posix()))
+                except (SandboxError, OSError):
+                    continue
+        matches.sort(key=lambda item: (-item[0], item[1]))
+        total = len(matches)
+        output = "\n".join(item[1] for item in matches[:limit]) or "(no matching files)"
+        if total > limit:
+            output += f"\n... (showing {limit} of {total} total matches)"
+        return ToolResult(True, output, meta={"total": total, "shown": min(total, limit),
+                                             "truncated": total > limit})
+    except (SandboxError, OSError, ValueError) as exc:
+        return ToolResult(False, str(exc))
+
+
+def _glob_match(relative: str, pattern: str) -> bool:
+    parts, tokens = relative.split("/"), pattern.split("/")
+
+    @functools.cache
+    def match(p: int, t: int) -> bool:
+        if t == len(tokens):
+            return p == len(parts)
+        if tokens[t] == "**":
+            return match(p, t + 1) or (p < len(parts) and match(p + 1, t))
+        return p < len(parts) and fnmatch.fnmatchcase(parts[p], tokens[t]) and match(p + 1, t + 1)
+
+    return match(0, 0)
 
 
 def read_file(cwd: str, path: str, start_line: int = 1, end_line: int = 400, *,
@@ -440,6 +508,23 @@ def edit_file(cwd: str, path: str, old_text: str = "", new_text: str = "",
     )
 
 
+def write_file(cwd: str, path: str, content: str, *, read_files: set[str] | None = None,
+               config: Config | None = None) -> ToolResult:
+    """创建文件；覆盖前要求同一会话已经读取该文件。"""
+    try:
+        target = resolve_in_workspace(cwd, path,
+                                      allow_outside=bool(config and config.allow_outside_cwd))
+    except SandboxError as exc:
+        return ToolResult(False, str(exc))
+    if target.exists() and target.is_dir():
+        return ToolResult(False, f"{path} is a directory")
+    key = os.path.normcase(str(target))
+    if target.exists() and (read_files is None or key not in read_files):
+        return ToolResult(False, f"read_file must read {path} in this session before write_file can overwrite it")
+    return edit_file(cwd, path, new_text=content, create_if_missing=True,
+                     overwrite=True, config=config)
+
+
 def _count(diff: str, prefix: str) -> int:
     return sum(
         1
@@ -508,7 +593,9 @@ def run_shell(cwd: str, command: str, timeout_sec: int | None = None, *,
 
     timed_out = False
     cancelled = False
-    outputs: list[list[str]] = [[], []]
+    from .background import BoundedOutput
+
+    outputs = [BoundedOutput(512 * 1024), BoundedOutput(512 * 1024)]
     output_lock = threading.Lock()
     output_length = 0
 
@@ -519,11 +606,11 @@ def run_shell(cwd: str, command: str, timeout_sec: int | None = None, *,
             while raw := stream.buffer.read1(4096):
                 chunk = decoder.decode(raw)
                 with output_lock:
-                    chunks.append(chunk)
+                    chunks.append(chunk.encode("utf-8"))
                     output_length += len(raw)
             tail = decoder.decode(b"", final=True)
             with output_lock:
-                chunks.append(tail)
+                chunks.append(tail.encode("utf-8"))
         except (OSError, ValueError):
             pass
         finally:
@@ -544,7 +631,7 @@ def run_shell(cwd: str, command: str, timeout_sec: int | None = None, *,
                 elapsed = now - last_callback
                 if (on_output is not None and output_length > reported_length
                         and elapsed >= (0.3 if reported_length == 0 else 1.0)):
-                    snapshot = "\n".join("".join(chunks) for chunks in outputs)
+                    snapshot = "\n".join(chunks.text() for chunks in outputs)
                     reported_length = output_length
                     last_callback = now
             if snapshot is not None:
@@ -573,7 +660,7 @@ def run_shell(cwd: str, command: str, timeout_sec: int | None = None, *,
             reader.join(timeout=0.5)
 
     with output_lock:
-        stdout, stderr = ("".join(chunks) for chunks in outputs)
+        stdout, stderr = (chunks.text() for chunks in outputs)
 
     duration = time.monotonic() - started
     code = proc.returncode
@@ -629,7 +716,7 @@ def _process_group_kwargs() -> dict[str, object]:
 
 def _kill_tree(proc: subprocess.Popen) -> None:
     """Kill a child and its descendants; a plain kill leaves grandchildren."""
-    if proc.poll() is not None:
+    if os.name == "nt" and proc.poll() is not None:
         return
     try:
         if os.name == "nt":
@@ -643,7 +730,8 @@ def _kill_tree(proc: subprocess.Popen) -> None:
         else:
             import signal
 
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            # 独立进程组的 id 等于最初的 pid；组长退出后仍可终止后代。
+            os.killpg(proc.pid, signal.SIGKILL)
     except (OSError, subprocess.SubprocessError):
         pass
     with contextlib.suppress(OSError):
@@ -654,16 +742,19 @@ def _kill_tree(proc: subprocess.Popen) -> None:
 # registry / dispatch
 # --------------------------------------------------------------------------- #
 
-TOOL_NAMES = ("list_files", "read_file", "search_files", "edit_file", "run_shell")
+TOOL_NAMES = ("list_files", "read_file", "search_files", "glob_files", "edit_file", "write_file",
+              "run_shell", "shell_output", "kill_shell", "web_fetch")
 
 # Tools that mutate the workspace and therefore always need approval (in `ask`).
-MUTATING_TOOLS = frozenset({"edit_file", "run_shell"})
+MUTATING_TOOLS = frozenset({"edit_file", "write_file", "run_shell", "web_fetch"})
 
 
 def dispatch_tool(cwd: str, name: str, arguments: dict, *,
                   config: Config | None = None,
                   cancel_event: threading.Event | None = None,
-                  on_output: Callable[[str], None] | None = None) -> ToolResult:
+                  on_output: Callable[[str], None] | None = None,
+                  read_files: set[str] | None = None,
+                  background_manager: BackgroundManager | None = None) -> ToolResult:
     """Validate and run one tool call. Never raises."""
     if name not in TOOL_NAMES:
         return ToolResult(
@@ -681,14 +772,29 @@ def dispatch_tool(cwd: str, name: str, arguments: dict, *,
                 int(arguments.get("max_depth") or 3),
                 config=config,
             )
+        if name == "glob_files":
+            max_results = 200 if arguments.get("max_results") is None else arguments.get("max_results")
+            return glob_files(cwd, str(arguments.get("pattern") or ""),
+                              str(arguments.get("path") or "."),
+                              max_results, config=config)
         if name == "read_file":
-            return read_file(
+            result = read_file(
                 cwd,
                 str(arguments.get("path") or ""),
                 int(arguments.get("start_line") or 1),
                 int(arguments.get("end_line") or 400),
                 config=config,
             )
+            if result.ok and read_files is not None:
+                target = resolve_in_workspace(cwd, str(arguments.get("path") or ""),
+                                              allow_outside=bool(config and config.allow_outside_cwd))
+                read_files.add(os.path.normcase(str(target)))
+            return result
+        if name == "write_file":
+            if not isinstance(arguments.get("content"), str):
+                return ToolResult(False, "content must be a string")
+            return write_file(cwd, str(arguments.get("path") or ""), arguments["content"],
+                              read_files=read_files, config=config)
         if name == "search_files":
             return search_files(
                 cwd,
@@ -711,6 +817,23 @@ def dispatch_tool(cwd: str, name: str, arguments: dict, *,
                 overwrite=bool(arguments.get("overwrite") or False),
                 config=config,
             )
+        if name in {"shell_output", "kill_shell"} or (name == "run_shell" and arguments.get("background")):
+            if background_manager is None:
+                return ToolResult(False, "background shells require a session manager")
+            if name == "shell_output":
+                wait_sec = 0 if arguments.get("wait_sec") is None else arguments.get("wait_sec")
+                return background_manager.output(
+                    str(arguments.get("shell_id") or ""),
+                    wait_sec,
+                    cancel_event=cancel_event,
+                )
+            if name == "kill_shell":
+                return background_manager.kill(str(arguments.get("shell_id") or ""))
+            return background_manager.start(str(arguments.get("command") or ""))
+        if name == "web_fetch":
+            from .web import web_fetch
+
+            return web_fetch(str(arguments.get("url") or ""), arguments.get("max_chars", 20000))
         return run_shell(
             cwd,
             str(arguments.get("command") or ""),

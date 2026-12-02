@@ -32,6 +32,7 @@ from acp import RequestError
 from acp.interfaces import Agent, Client
 
 from . import __version__
+from .background import BackgroundManager
 from .compaction import (
     HISTORY_LIMIT,
     MAX_COMPACTIONS_PER_TURN,
@@ -82,6 +83,7 @@ from .session_store import SessionStore, trim_transcript
 from .thread_pool import WarmThreadPool
 from .tools import TOOL_NAMES, ToolResult, dispatch_tool
 from .transport import AuthRequired, Cancelled, ReplyChunk, Upstream, UpstreamError
+from .web import inspect_url, normalize_host, web_fetch
 
 log = logging.getLogger("museai_acp.server")
 
@@ -92,6 +94,7 @@ MODES = (MODE_LOCAL, MODE_CLOUD)
 CONFIG_APPROVAL = "approval_mode"
 
 SLASH_COMMANDS = [
+    ("shells", "列出后台 shell 的命令、状态和运行时长"),
     ("memory", "列出项目指令；/memory reload 重新加载"),
     ("sessions", "列出当前目录最近保存的会话"),
     ("mode", "Switch mode: /mode local_coding | cloud_muse"),
@@ -132,6 +135,8 @@ class Session:
     first_user_request: str = ""
     latest_user_request: str = ""
     touched_files: set[str] = field(default_factory=set)
+    read_files: set[str] = field(default_factory=set)
+    background_shells: BackgroundManager = field(init=False)
     recent_calls: list[str] = field(default_factory=list)
     instructions: list[Instruction] = field(default_factory=list)
     client_instructions: str = ""
@@ -156,6 +161,9 @@ class Session:
 
     # tools the user chose "allow always" for, within this session
     trusted: set[str] = field(default_factory=set)
+
+    def __post_init__(self) -> None:
+        self.background_shells = BackgroundManager(self.cwd)
 
     def reset_turn(self) -> None:
         self.cancel = asyncio.Event()
@@ -466,6 +474,7 @@ class MuseAIAgent(Agent):
         resolved_cwd = self._validate_cwd(cwd)
         client_text = self._client_instructions(system_prompt)
         session = self._sessions.get(session_id)
+        approval_reset = False
         if session is not None and session.busy:
             raise RequestError.invalid_params({"detail": "session is busy"})
         if session is None:
@@ -490,12 +499,20 @@ class MuseAIAgent(Agent):
                 client_instructions=client_text if system_prompt is not None
                 else record.get("client_instructions", ""),
             )
+            default_approval = ApprovalMode.parse(self._config.default_approval_mode)
+            if session.approval is ApprovalMode.AUTO and default_approval is not ApprovalMode.AUTO:
+                session.approval = default_approval
+                approval_reset = True
             session.context_handoff = handoff_message(restored_summary(
                 session.summary, session.transcript, session.first_user_request,
                 session.latest_user_request, session.plan, session.touched_files,
                 session.recent_calls), session.plan)
             await self._open_session(session, mcp_servers)
         else:
+            await asyncio.to_thread(session.background_shells.close)
+            session.background_shells = BackgroundManager(resolved_cwd)
+            session.read_files.clear()
+            session.trusted.clear()
             if os.path.normcase(session.cwd) != os.path.normcase(resolved_cwd):
                 log.warning("session %s cwd changed: %s -> %s", session_id,
                             session.cwd, resolved_cwd)
@@ -516,6 +533,9 @@ class MuseAIAgent(Agent):
                 type="text", text=entry["text"])))
         if session.plan:
             await self._update(session_id, self._plan_update(session))
+        if approval_reset:
+            await self._chunk(session_id, "恢复会话时，审批模式已重置为配置默认值 "
+                              f"`{session.approval.value}`。可在客户端审批设置中重新选择 `auto`。")
         self._save_session(session)
         return acp.schema.LoadSessionResponse(
             modes=self._mode_state(session.mode), config_options=self._config_options(session.approval))
@@ -555,6 +575,7 @@ class MuseAIAgent(Agent):
             return
 
         session.cancel.set()
+        await asyncio.to_thread(session.background_shells.close)
         self._save_session(session)
         if session.mcp_hub is not None:
             await session.mcp_hub.aclose()
@@ -1037,14 +1058,26 @@ class MuseAIAgent(Agent):
             prompt_text = self._with_system_context(session, text)
             session.context_handoff = ""
             session.thread_chars += len(prompt_text)
-            try:
-                result = await self._upstream.send(
-                    session.thread_id, prompt_text, on_chunk=on_chunk, cancel=cancel
-                )
-            except UpstreamError as exc:
-                if cancel.is_set():
+            for attempt in range(4):
+                try:
+                    if cancel.is_set():
+                        raise Cancelled()
+                    result = await self._upstream.send(
+                        session.thread_id, prompt_text, on_chunk=on_chunk, cancel=cancel
+                    )
+                    break
+                except UpstreamError as exc:
+                    if cancel.is_set():
+                        raise Cancelled() from exc
+                    if isinstance(exc, (AuthRequired, Cancelled)) or not exc.retryable or attempt == 3:
+                        raise
+                    await self._chunk(session.session_id,
+                                      f"_(muse.ai connection hiccup, retrying {attempt + 1}/3…)_\n")
+                    try:
+                        await asyncio.wait_for(cancel.wait(), timeout=(1, 3, 8)[attempt])
+                    except TimeoutError:
+                        continue
                     raise Cancelled() from exc
-                raise
             session.thread_chars += max(0, len(result.text) - received_chars)
             if parser is not None:
                 emit_events(parser.flush())
@@ -1272,20 +1305,49 @@ class MuseAIAgent(Agent):
                     call.name, call.arguments, self._config.shell_timeout_sec,
                     cancel=cancel,
                 )
+            elif call.name == "web_fetch":
+                result = await asyncio.to_thread(
+                    web_fetch, str(call.arguments.get("url") or ""),
+                    call.arguments.get("max_chars", 20000),
+                    allow_private=session.approval is ApprovalMode.ASK,
+                )
             else:
+                dispatch_kwargs: dict[str, object] = {
+                    "config": self._config,
+                    "cancel_event": cancel_flag,
+                    "on_output": (
+                        on_output
+                        if call.name == "run_shell" and not call.arguments.get("background")
+                        else None
+                    ),
+                }
+                if call.name == "write_file":
+                    dispatch_kwargs["read_files"] = session.read_files
+                if call.name in {"shell_output", "kill_shell"} or (
+                    call.name == "run_shell" and call.arguments.get("background")
+                ):
+                    dispatch_kwargs["background_manager"] = session.background_shells
                 result = await loop.run_in_executor(
                     None,
                     lambda: dispatch_tool(
                         session.cwd,
                         call.name,
                         call.arguments,
-                        config=self._config,
-                        cancel_event=cancel_flag,
-                        on_output=on_output if call.name == "run_shell" else None,
+                        **dispatch_kwargs,
                     ),
                 )
             session.tool_executions += 1
-            if call.name == "edit_file" and result.ok:
+            if call.name == "read_file" and result.ok and not cancel.is_set():
+                try:
+                    target = resolve_in_workspace(
+                        session.cwd,
+                        str(call.arguments.get("path") or ""),
+                        allow_outside=self._config.allow_outside_cwd,
+                    )
+                    session.read_files.add(os.path.normcase(str(target)))
+                except SandboxError:
+                    pass
+            if call.name in {"edit_file", "write_file"} and result.ok:
                 session.touched_files.add(str(call.arguments.get("path", "?")))
         except Cancelled:
             cancel.set()
@@ -1396,7 +1458,7 @@ class MuseAIAgent(Agent):
                 f"unknown tool {tool!r}. Available: {', '.join(TOOL_NAMES)}"
             )
 
-        if tool in {"read_file", "edit_file", "list_files", "search_files"}:
+        if tool in {"read_file", "edit_file", "write_file", "list_files", "search_files", "glob_files"}:
             path = str(call.arguments.get("path") or ".")
             try:
                 resolve_in_workspace(
@@ -1405,9 +1467,44 @@ class MuseAIAgent(Agent):
             except SandboxError as exc:
                 return False, str(exc)
 
+        if tool == "write_file":
+            if session.approval is ApprovalMode.READ_ONLY:
+                return False, describe_denial(
+                    tool, mode=session.approval, command=command, cwd=session.cwd,
+                    allow_outside=self._config.allow_outside_cwd,
+                )
+            raw_path = call.arguments.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                return False, "path must not be empty"
+            try:
+                target = resolve_in_workspace(
+                    session.cwd, raw_path, allow_outside=self._config.allow_outside_cwd,
+                )
+            except SandboxError as exc:
+                return False, str(exc)
+            if target.exists() and target.is_dir():
+                return False, f"{raw_path} is a directory"
+            if target.exists() and os.path.normcase(str(target)) not in session.read_files:
+                return False, "Use read_file on this file in the current session before overwriting it."
+
+        if tool == "web_fetch":
+            if session.approval is ApprovalMode.READ_ONLY:
+                return False, "read_only disables web_fetch"
+            try:
+                info = await asyncio.to_thread(inspect_url, str(call.arguments.get("url") or ""))
+            except (ValueError, OSError) as exc:
+                return False, str(exc)
+            if session.approval is ApprovalMode.AUTO:
+                if info.private:
+                    return False, "Private addresses require ask approval to prevent SSRF access to intranet services."
+                return True, ""
+            if f"web_fetch:{info.host}" in session.trusted:
+                return True, ""
+            return await self._ask_permission(session, call, tool_call_id, kind)
+
         policy = {"mode": session.approval, "command": command, "cwd": session.cwd,
                   "allow_outside": self._config.allow_outside_cwd}
-        if session.approval is ApprovalMode.READ_ONLY and tool in {"edit_file", "run_shell"}:
+        if session.approval is ApprovalMode.READ_ONLY and tool in {"edit_file", "write_file", "run_shell"}:
             return False, describe_denial(tool, **policy)
         if should_auto_approve(tool, **policy):
             return True, ""
@@ -1438,7 +1535,9 @@ class MuseAIAgent(Agent):
             ),
         ]
 
-        content = _preview_content(call)
+        content = _preview_content(
+            call, cwd=session.cwd, allow_outside=self._config.allow_outside_cwd,
+        )
         try:
             response = await self._require_conn().request_permission(
                 session_id=session.session_id,
@@ -1470,6 +1569,10 @@ class MuseAIAgent(Agent):
                         head = command_head(str(call.arguments.get("command") or ""))
                         if head:
                             session.trusted.add(f"run_shell:{head}")
+                    elif call.name == "web_fetch":
+                        host = normalize_host(str(call.arguments.get("url") or ""))
+                        if host:
+                            session.trusted.add(f"web_fetch:{host}")
                     else:
                         session.trusted.add(call.name)
                     log.info("session %s trusts tool %s for this session",
@@ -1495,6 +1598,10 @@ class MuseAIAgent(Agent):
 
         if command == "status":
             await self._chunk(session.session_id, await self._status_text(session))
+            return True
+
+        if command == "shells":
+            await self._chunk(session.session_id, self._shells_text(session))
             return True
 
         if command == "memory":
@@ -1618,7 +1725,17 @@ class MuseAIAgent(Agent):
             lines.append(f"- MCP tools: {len(session.mcp_hub.tools)}")
         if status.vm_id:
             lines.append(f"- vm: `{status.vm_id}`")
+        lines.append(self._shells_text(session, running_only=True))
         return "\n".join(lines)
+
+    def _shells_text(self, session: Session, *, running_only: bool = False) -> str:
+        shells = session.background_shells.list()
+        if running_only:
+            shells = [item for item in shells if item["status"] == "running"]
+        lines = ["后台 shell："]
+        lines.extend(f"- {item['shell_id']} | {item['command']} | {item['status']} | "
+                     f"{item['duration_sec']:.1f}s | exit={item['exit_code']}" for item in shells)
+        return "\n".join(lines) if shells else "后台 shell：无"
 
     # -- shutdown -----------------------------------------------------------
 
@@ -1632,6 +1749,8 @@ class MuseAIAgent(Agent):
             session.cancel.set()
             self._save_session(session)
             self._owned_threads.add(session.thread_id)
+        await asyncio.gather(*(asyncio.to_thread(session.background_shells.close)
+                               for session in self._sessions.values()))
         await asyncio.gather(*(
             session.mcp_hub.aclose() for session in self._sessions.values()
             if session.mcp_hub is not None
@@ -1806,6 +1925,16 @@ def _describe_call(call: ToolCall) -> tuple[str, str]:
         return f"Read {args.get('path', '?')}", "read"
     if call.name == "search_files":
         return f"Search {args.get('path') or '.'}", "search"
+    if call.name == "glob_files":
+        return f"Glob {args.get('pattern', '*')}", "search"
+    if call.name == "write_file":
+        return f"Write {args.get('path', '?')}", "edit"
+    if call.name == "web_fetch":
+        return f"Fetch {args.get('url', '?')}", "fetch"
+    if call.name == "shell_output":
+        return f"Read shell {args.get('shell_id', '?')}", "read"
+    if call.name == "kill_shell":
+        return f"Kill shell {args.get('shell_id', '?')}", "execute"
     if call.name == "edit_file":
         path = args.get("path", "?")
         verb = "Create" if args.get("create_if_missing") and not args.get("old_text") else "Edit"
@@ -1817,8 +1946,22 @@ def _describe_call(call: ToolCall) -> tuple[str, str]:
     return f"{call.name}", "other"
 
 
-def _preview_content(call: ToolCall) -> list | None:
+def _preview_content(call: ToolCall, *, cwd: str | None = None,
+                     allow_outside: bool = False) -> list | None:
     """Rich content for the approval dialog: a diff for edits, else the args."""
+    if call.name == "write_file":
+        path = str(call.arguments.get("path", "?"))
+        before = ""
+        if cwd:
+            try:
+                target = resolve_in_workspace(cwd, path, allow_outside=allow_outside)
+                if target.is_file():
+                    before = target.read_text(encoding="utf-8", errors="replace")
+            except (SandboxError, OSError):
+                before = ""
+        return [acp.schema.FileEditToolCallContent(
+            type="diff", path=path, old_text=before or None,
+            new_text=str(call.arguments.get("content") or ""))]
     if call.name == "edit_file":
         path = str(call.arguments.get("path", "?"))
         edits = call.arguments.get("edits")
@@ -1868,12 +2011,13 @@ def _preview_content(call: ToolCall) -> list | None:
 
 def _content_for(call: ToolCall, result) -> list | None:
     """Completion content: a diff for edits, else the (truncated) output."""
-    if call.name == "edit_file" and result.diff:
+    if call.name in {"edit_file", "write_file"} and result.diff:
         before = result.meta.get(
             "before", str(call.arguments.get("old_text") or "")
         )
         after = result.meta.get(
-            "after", str(call.arguments.get("new_text") or "")
+            "after",
+            str(call.arguments.get("new_text") or call.arguments.get("content") or ""),
         )
         return [
             acp.schema.FileEditToolCallContent(
@@ -1905,7 +2049,7 @@ def _help_text() -> str:
     lines.extend(
         [
             "",
-            "Modes: `local_coding` uses the five local tools in your workspace; "
+            "Modes: `local_coding` uses local adapter tools in your workspace; "
             "`cloud_muse` passes everything to the muse.ai cloud agent.",
             "- `list_files`: list the workspace directory tree.",
             "- `read_file`: read numbered file lines.",
@@ -1913,6 +2057,11 @@ def _help_text() -> str:
             "- `edit_file`: apply exact replacements or atomic multi-hunk edits; "
             "whole-file replacement requires overwrite=true.",
             "- `run_shell`: run workspace commands with streaming progress.",
+            "- `glob_files`: find paths by glob, newest first.",
+            "- `write_file`: create or replace a file after reading existing content.",
+            "- `shell_output`: read incremental output and status of a background shell.",
+            "- `kill_shell`: stop a background shell process tree.",
+            "- `web_fetch`: fetch HTTP(S) text with host approval in ask mode.",
             "Approval: `ask` prompts for writes and general shell commands, "
             "`read_only` refuses them, `auto` allows everything.",
         ]

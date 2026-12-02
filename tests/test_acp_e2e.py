@@ -2144,15 +2144,19 @@ def test_status_limits_over_jsonrpc(client_factory, workdir):
 
 
 @pytest.mark.asyncio
-async def test_help_lists_five_local_tools(agent_setup):
+async def test_help_lists_local_tools(agent_setup):
+    from museai_acp.tools import TOOL_NAMES
+
     agent, session, _, client = agent_setup
 
     await agent.prompt(session.session_id, [{"type": "text", "text": "/help"}])
     text = _agent_text(client)
 
-    assert "five local tools" in text
+    assert "local adapter tools" in text
+    assert "five local tools" not in text
     assert "four local tools" not in text
-    for tool in ("list_files", "read_file", "search_files", "edit_file", "run_shell"):
+    assert "/shells" in text
+    for tool in TOOL_NAMES:
         assert f"- `{tool}`:" in text
     assert "overwrite=true" in text
 

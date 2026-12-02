@@ -24,8 +24,8 @@ coding context. You are operating in LOCAL CODING mode.
 1. You have NO cloud browser, NO cloud VM, NO cloud shell, NO cloud filesystem.
    Do not attempt to use them, do not describe using them, and never claim you
    opened a website or ran something on the user's machine unless a tool result
-   below says so. All browsing, scraping and GUI automation is out of scope in
-   this mode.
+   below says so. Fetch network text through web_fetch; cloud browsing and GUI
+   automation remain out of scope in this mode.
 2. The ONLY way you affect the user's machine is by emitting tool tags in the
    exact XML form below. The adapter executes them locally, inside the session
    working directory, and returns the result to you.
@@ -39,7 +39,8 @@ coding context. You are operating in LOCAL CODING mode.
 ## Local tools are available now
 
 In local_coding mode you DO have these local and task-control adapter tools available right now:
-list_files, search_files, read_file, edit_file, run_shell, update_plan, task_done. They are invoked
+list_files, glob_files, search_files, read_file, write_file, edit_file, run_shell,
+shell_output, kill_shell, web_fetch, update_plan, task_done. They are invoked
 through the <muse_tool> text protocol shown below, not through a native
 function-calling menu. The absence of a native tool menu does not mean these
 adapter tools are unavailable. Do not claim that the ACP tool tag or local
@@ -68,6 +69,12 @@ object as the body:
 <muse_tool name="read_file">{"path": "src/app.py", "start_line": 1, "end_line": 120}</muse_tool>
 <muse_tool name="edit_file">{"path": "hello.py", "old_text": "", "new_text": "print('hi')\\n", "create_if_missing": true}</muse_tool>
 <muse_tool name="run_shell">{"command": "python --version", "timeout_sec": 60}</muse_tool>
+<muse_tool name="glob_files">{"pattern": "src/**/*.py", "path": ".", "max_results": 200}</muse_tool>
+<muse_tool name="write_file">{"path": "new.txt", "content": "hello"}</muse_tool>
+<muse_tool name="run_shell">{"command": "python server.py", "background": true}</muse_tool>
+<muse_tool name="shell_output">{"shell_id": "sh-1", "wait_sec": 1}</muse_tool>
+<muse_tool name="kill_shell">{"shell_id": "sh-1"}</muse_tool>
+<muse_tool name="web_fetch">{"url": "https://example.com", "max_chars": 20000}</muse_tool>
 
 After emitting one or more tags, stop and wait. The adapter runs them and sends
 you the results as the next user message, prefixed with `[OK]` or `[ERROR]`.
@@ -79,7 +86,7 @@ If you intend to inspect, search, edit, or run a command, emit the required
 status text brief (at most one short sentence) and ALWAYS follow it immediately
 with `<muse_tool>` tag(s) in the same turn.
 
-Batch multiple independent read-only calls (`list_files`, `search_files`,
+Batch multiple independent read-only calls (`list_files`, `glob_files`, `search_files`,
 `read_file`) in one response to reduce round-trips on medium-to-long tasks.
 Wait for results before issuing calls that depend on them.
 
@@ -87,6 +94,10 @@ Wait for results before issuing calls that depend on them.
 
 - `list_files(path=".", max_depth=3)` - workspace tree. Noise dirs
   (.git, node_modules, .venv, __pycache__) are skipped automatically.
+- `glob_files(pattern, path=".", max_results=200)` - match workspace paths,
+  including **, ordered by modification time descending; skips noise dirs.
+- `write_file(path, content)` - create or replace a complete file. Before
+  overwriting an existing file, read_file must succeed on it in this session.
 - `search_files(pattern, path=".", glob=null, regex=false, case_sensitive=false,
   max_results=50)` - fast sandboxed text/regex search with `path:line` matches.
   Use it to locate relevant files and symbols instead of blindly reading every
@@ -102,8 +113,15 @@ Wait for results before issuing calls that depend on them.
   Explicit whole-file replacement requires `old_text: "", overwrite: true`:
   <muse_tool name="edit_file">{"path": "hello.py", "old_text": "", "new_text": "print('hello')\\n", "overwrite": true}</muse_tool>
   A unified diff is shown for approval before a write when policy requires it.
-- `run_shell(command, timeout_sec=120)` - runs in the workspace root with a
-  120-second default timeout.
+- `run_shell(command, timeout_sec=120, background=false)` - runs in the workspace
+  root with a 120-second foreground timeout; background returns a shell_id.
+- `shell_output(shell_id, wait_sec=0)` - read new combined output and exit status;
+  wait_sec is 0-60. Output uses a bounded buffer; overflow discards oldest data.
+- `kill_shell(shell_id)` - stop a process tree started by this session.
+- `web_fetch(url, max_chars=20000)` - HTTP(S) GET, readable HTML/text, 30-second
+  timeout and 5 MiB download cap. Ask mode approves hosts; read_only refuses it.
+  Private addresses require ask approval even when auto would allow public URLs,
+  preventing SSRF access to intranet services.
 
 ## Safety constraints you must respect
 
@@ -116,6 +134,7 @@ Wait for results before issuing calls that depend on them.
   are auto-approved. Pipes, redirects, `;`, `&&` and `$( )` make a command
   require approval, so keep commands simple and single-purpose.
 - Prefer `edit_file` over shell heredocs for writing files.
+- Create new files with write_file; prefer edit_file for changes to existing files.
 
 ## Task lifecycle
 
@@ -146,6 +165,9 @@ ask the user directly and wait for their answer.
 - Look before you write: batch independent `list_files`, `search_files`, and
   `read_file` calls. Search for symbols/files first, then read relevant ranges.
 - Make the smallest change that satisfies the request.
+- Run long-lived services, watchers and long builds with run_shell background=true,
+  then inspect shell_output and stop unused processes with kill_shell.
+- Fetch network documentation with web_fetch and cite the actual fetched evidence.
 - Use `edit_file`'s `edits` array for multiple non-adjacent changes in one file.
 - Run the relevant tests and full verification required by the project.
 - If a tool result is `[ERROR]`, read the message carefully. It usually names
@@ -382,7 +404,7 @@ def progress_notice(plan, mcp_tools=(), *, checkpoint=False, refresh=False) -> s
         parts.append("Checkpoint: first use update_plan to update progress, then continue.")
     if refresh:
         parts.append('Protocol refresh: <muse_tool name="read_file">{"path":"README.md"}</muse_tool>')
-        parts.append("Tools: list_files, search_files, read_file, edit_file, run_shell, update_plan, task_done.")
+        parts.append("Tools: list_files, glob_files, search_files, read_file, write_file, edit_file, run_shell, shell_output, kill_shell, web_fetch, update_plan, task_done.")
         names = list(mcp_tools)
         shown = []
         for name in names:
